@@ -564,6 +564,99 @@ fn set_arrangement(arrangement: Arrangement, cx: &mut App) {
     .detach();
 }
 
+/// The projects taken out of the panel to keep it to the ones being worked
+/// on, each by [`project_id`]. One for the whole application and kept across
+/// restarts, like [`Arrangement`]: which projects are set aside is not a fact
+/// about any one window.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct HiddenProjects(Vec<String>);
+
+impl Global for HiddenProjects {}
+
+impl HiddenProjects {
+    fn contains(&self, id: &str) -> bool {
+        self.0.iter().any(|held| held == id)
+    }
+}
+
+const HIDDEN_PROJECTS_KEY: &str = "hidden_projects";
+
+fn hidden_projects(cx: &mut App) -> HiddenProjects {
+    if let Some(hidden) = cx.try_global::<HiddenProjects>() {
+        return hidden.clone();
+    }
+    let hidden = db::kvp::KeyValueStore::global(cx)
+        .scoped(WIDTH_NAMESPACE)
+        .read(HIDDEN_PROJECTS_KEY)
+        .log_err()
+        .flatten()
+        .and_then(|stored| serde_json::from_str::<HiddenProjects>(&stored).log_err())
+        .unwrap_or_default();
+    cx.set_global(hidden.clone());
+    hidden
+}
+
+fn set_project_hidden(id: &str, hidden: bool, cx: &mut App) {
+    let mut projects = hidden_projects(cx);
+    projects.0.retain(|held| held != id);
+    if hidden {
+        projects.0.push(id.to_owned());
+    }
+    set_hidden_projects(projects, cx);
+}
+
+fn set_hidden_projects(hidden: HiddenProjects, cx: &mut App) {
+    let Some(stored) = serde_json::to_string(&hidden).log_err() else {
+        return;
+    };
+    cx.set_global(hidden);
+    cx.refresh_windows();
+    let store = db::kvp::KeyValueStore::global(cx);
+    cx.background_spawn(async move {
+        store
+            .scoped(WIDTH_NAMESPACE)
+            .write(HIDDEN_PROJECTS_KEY.to_owned(), stored)
+            .await
+            .log_err();
+    })
+    .detach();
+}
+
+/// What a project is remembered by while it is hidden. The host is part of
+/// it: the same path on two machines is two projects.
+fn project_id(key: &ProjectGroupKey) -> String {
+    let paths = key
+        .path_list()
+        .ordered_paths()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    match key.host() {
+        Some(host) => format!("{}\n{paths}", host.display_name()),
+        None => paths,
+    }
+}
+
+/// The projects the panel shows, and the ones it leaves out.
+fn split_hidden(
+    tree: Vec<RepositoryRow>,
+    hidden: &HiddenProjects,
+) -> (Vec<RepositoryRow>, Vec<RepositoryRow>) {
+    tree.into_iter().partition(|row| {
+        // The project on screen stays whatever was unticked: a panel that
+        // hides the worktree you are in has lost track of you.
+        !hidden.contains(&project_id(&row.key))
+            || row.worktrees.iter().any(|worktree| worktree.is_active)
+    })
+}
+
+/// A project as the panel's "Projects" menu lists it.
+#[derive(Clone)]
+struct ProjectChoice {
+    id: String,
+    name: SharedString,
+}
+
 #[derive(Default)]
 struct ProjectScans {
     /// By host as well as root: two hosts can each have a project at the same
@@ -3816,16 +3909,21 @@ fn edited_ago(elapsed: Duration) -> String {
 
 /// The button in the panel's header that chooses how its worktrees are
 /// grouped and sorted.
-fn render_arrangement_menu(current: Arrangement) -> impl IntoElement {
+fn render_arrangement_menu(
+    current: Arrangement,
+    projects: Arc<[ProjectChoice]>,
+    any_hidden: bool,
+) -> impl IntoElement {
     PopoverMenu::new("worktree-arrangement")
         .trigger_with_tooltip(
             IconButton::new("worktree-arrangement-trigger", IconName::Filter)
                 .icon_size(IconSize::Small)
-                .toggle_state(current != Arrangement::default()),
-            Tooltip::text("Group and Sort"),
+                .toggle_state(current != Arrangement::default() || any_hidden),
+            Tooltip::text("Group, Sort, and Show"),
         )
         .anchor(gpui::Anchor::TopRight)
         .menu(move |window, cx| {
+            let projects = projects.clone();
             Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
                 menu = menu.header("Group By");
                 for group_by in GroupBy::ALL {
@@ -3857,9 +3955,96 @@ fn render_arrangement_menu(current: Arrangement) -> impl IntoElement {
                         },
                     );
                 }
-                menu
+                if projects.is_empty() {
+                    return menu;
+                }
+                menu.separator()
+                    .submenu("Projects", move |mut menu, _, _| {
+                        // Open while projects are ticked, so that setting a
+                        // few aside is one trip into the menu rather than one
+                        // per project.
+                        menu = menu.keep_open_on_confirm(true).custom_entry(
+                            |_, _| Label::new("Show All").into_any_element(),
+                            |_, cx| set_hidden_projects(HiddenProjects::default(), cx),
+                        );
+                        menu = menu.separator();
+                        for project in projects.iter() {
+                            let shown_id = project.id.clone();
+                            let toggled_id = project.id.clone();
+                            let name = project.name.clone();
+                            // Drawn from the stored set each time rather than
+                            // captured: a submenu cannot be rebuilt, so a
+                            // captured tick would stay as it was when opened.
+                            menu = menu.custom_entry(
+                                move |_, cx| {
+                                    let shown = !hidden_projects(cx).contains(&shown_id);
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .justify_between()
+                                        .child(Label::new(name.clone()).single_line())
+                                        .when(shown, |this| {
+                                            this.child(
+                                                Icon::new(IconName::Check)
+                                                    .size(IconSize::Small)
+                                                    .color(Color::Accent),
+                                            )
+                                        })
+                                        .into_any_element()
+                                },
+                                move |_, cx| {
+                                    let hidden = hidden_projects(cx).contains(&toggled_id);
+                                    set_project_hidden(&toggled_id, !hidden, cx);
+                                },
+                            );
+                        }
+                        menu
+                    })
             }))
         })
+}
+
+/// The line under the list saying projects are hidden, so that a filtered
+/// panel never passes for the whole of it — and whether an agent in one of
+/// them is waiting, so setting a project aside does not mean missing it.
+fn render_hidden_footer(hidden: usize, waiting: usize, cx: &App) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .px_2()
+        .py_1()
+        .gap_1()
+        .border_t_1()
+        .border_color(cx.theme().colors().border_variant)
+        .child(
+            Label::new(format!(
+                "{hidden} hidden project{}",
+                if hidden == 1 { "" } else { "s" }
+            ))
+            .size(LabelSize::Small)
+            .color(Color::Muted),
+        )
+        .when(waiting > 0, |this| {
+            this.child(
+                h_flex()
+                    .gap_0p5()
+                    .child(
+                        Icon::new(IconName::AiClaude)
+                            .size(IconSize::XSmall)
+                            .color(agent_state_color(AgentState::NeedsInput)),
+                    )
+                    .child(
+                        Label::new(format!("{waiting} waiting for you"))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+            )
+        })
+        .child(div().flex_1())
+        .child(
+            Button::new("show-hidden-projects", "Show All")
+                .label_size(LabelSize::Small)
+                .on_click(|_, _, cx| set_hidden_projects(HiddenProjects::default(), cx)),
+        )
 }
 
 /// The disclosure chevron, turning a quarter circle as the repository opens and
@@ -6218,6 +6403,23 @@ impl Render for WorktreePanel {
                 linear.look_up_branches(branches.iter().map(|branch| branch.as_ref()), cx);
             });
         }
+        let mut choices: Vec<ProjectChoice> = tree
+            .iter()
+            .map(|row| ProjectChoice {
+                id: project_id(&row.key),
+                name: row.name.clone(),
+            })
+            .collect();
+        choices.sort_by(|a, b| a.name.cmp(&b.name));
+        let hidden = hidden_projects(cx);
+        let any_hidden = choices.iter().any(|choice| hidden.contains(&choice.id));
+        let has_projects = !tree.is_empty();
+        let (tree, hidden_rows) = split_hidden(tree, &hidden);
+        let waiting_in_hidden: usize = hidden_rows
+            .iter()
+            .flat_map(|row| row.worktrees.iter())
+            .map(|worktree| worktree.agents.needs_input)
+            .sum();
         let mut worktree_index = 0;
         let scroll = cx.default_global::<PanelView>().scroll.clone();
         let arrangement = arrangement(cx);
@@ -6255,7 +6457,11 @@ impl Render for WorktreePanel {
                             .min_w_0()
                             .child(self.filter.render(window, cx)),
                     )
-                    .child(render_arrangement_menu(arrangement))
+                    .child(render_arrangement_menu(
+                        arrangement,
+                        choices.into(),
+                        any_hidden,
+                    ))
                     .child(
                         IconButton::new("add-project", IconName::FolderAdd)
                             .icon_size(IconSize::Small)
@@ -6272,7 +6478,7 @@ impl Render for WorktreePanel {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .when(tree.is_empty(), |this| {
+                    .when(!has_projects, |this| {
                         this.child(
                             v_flex().p_4().gap_1().child(
                                 Label::new("No projects added")
@@ -6369,6 +6575,13 @@ impl Render for WorktreePanel {
                             .into_any_element()
                     })),
             )
+            .when(!hidden_rows.is_empty(), |this| {
+                this.child(render_hidden_footer(
+                    hidden_rows.len(),
+                    waiting_in_hidden,
+                    cx,
+                ))
+            })
             .children(self.context_menu.as_ref().map(|(menu, position, _)| {
                 gpui::deferred(
                     gpui::anchored()
@@ -7692,6 +7905,56 @@ pub(crate) mod tests {
         cx.run_until_parked();
         let after = panels[0].read_with(&mut cx, |panel, cx| closed_rows(panel, cx));
         assert_eq!(after, before);
+    }
+
+    #[gpui::test]
+    async fn a_hidden_project_leaves_the_panel_unless_it_is_on_screen(cx: &mut TestAppContext) {
+        let (fs, multi_workspace, _workspaces, panels, mut cx) = worktree_panels(cx, 1).await;
+        fs.insert_tree("/closed", json!({ ".git": {}, "file.txt": "hi" }))
+            .await;
+        let closed = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/closed")]));
+        multi_workspace.update(&mut cx, |multi_workspace, _| {
+            multi_workspace.test_add_project_group(ProjectGroup {
+                key: closed.clone(),
+                workspaces: Vec::new(),
+                expanded: true,
+            });
+        });
+        cx.run_until_parked();
+
+        let shown_and_hidden = |hidden: &HiddenProjects, cx: &mut VisualTestContext| {
+            panels[0].read_with(cx, |panel, cx| {
+                let (shown, hidden) = split_hidden(panel.tree(cx), hidden);
+                let names = |rows: Vec<RepositoryRow>| {
+                    rows.into_iter()
+                        .map(|row| row.key.matches(&closed))
+                        .collect::<Vec<_>>()
+                };
+                (names(shown), names(hidden))
+            })
+        };
+
+        let (shown, hidden) = shown_and_hidden(&HiddenProjects::default(), &mut cx);
+        assert!(shown.contains(&true), "nothing hidden shows every project");
+        assert!(hidden.is_empty());
+
+        let (shown, hidden) =
+            shown_and_hidden(&HiddenProjects(vec![project_id(&closed)]), &mut cx);
+        assert!(!shown.contains(&true), "the hidden project leaves the list");
+        assert!(shown.contains(&false), "the others stay");
+        assert_eq!(hidden, vec![true]);
+
+        let on_screen = panels[0].read_with(&mut cx, |panel, cx| {
+            panel
+                .tree(cx)
+                .into_iter()
+                .find(|row| row.worktrees.iter().any(|worktree| worktree.is_active))
+                .map(|row| project_id(&row.key))
+        });
+        let on_screen = on_screen.expect("the window shows a worktree");
+        let (shown, hidden) = shown_and_hidden(&HiddenProjects(vec![on_screen]), &mut cx);
+        assert!(hidden.is_empty(), "the project on screen is never hidden");
+        assert_eq!(shown.len(), 2);
     }
 
     /// A worktree of a project with nothing open has no workspace to switch
