@@ -639,7 +639,7 @@ impl McpServerTool for FocusWorktree {
                     .map(|(window, panel, _)| (window, panel))
             })
             .with_context(|| format!("{} is not a worktree Bench lists", root.display()))?;
-        window.update(cx, |_, window, cx| {
+        cx.update_window(window.into(), |_, window, cx| {
             panel.update(cx, |panel, cx| panel.show_worktree(&root, window, cx))
         })??;
         respond(FocusWorktreeOutput { path: root })
@@ -740,7 +740,9 @@ impl McpServerTool for CreateWorktree {
                 cx,
             )
         })?;
-        let created = window.update(cx, |_, window, cx| {
+        // Not `WindowHandle::update`: that leases the window's `MultiWorkspace`,
+        // and the panel reads it to find the project, which panics.
+        let created = cx.update_window(window.into(), |_, window, cx| {
             panel.update(cx, |panel, cx| {
                 panel.create_worktree_in_project(
                     &root,
@@ -1257,7 +1259,7 @@ impl McpServerTool for OpenHtmlFile {
         let fs = cx.update(|cx| workspace.read(cx).project().read(cx).fs().clone());
         anyhow::ensure!(fs.is_file(&path).await, "{} does not exist", path.display());
 
-        window.update(cx, |_, window, cx| {
+        cx.update_window(window.into(), |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
                 let project_path = workspace
                     .project()
@@ -1580,7 +1582,7 @@ impl McpServerTool for BrowserOpen {
                     let window = window_for_workspace(&workspace, cx)?;
                     Ok((window, workspace))
                 })?;
-                window.update(cx, |_, window, cx| {
+                cx.update_window(window.into(), |_, window, cx| {
                     workspace.update(cx, |workspace, cx| {
                         let pane = workspace.active_pane().clone();
                         let pane = if input.to_the_side {
