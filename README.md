@@ -38,7 +38,7 @@ Bench runs your agents where they already live, in the terminal. It does not rep
 
 ## Agents that drive Bench
 
-Bench runs an MCP server, `bench_mcp`, so the agents in your terminals can use the editor they are sitting in. They can list your projects, create a worktree, read the open files and the active editor, read diagnostics, and open an HTML file. A lead agent in the main checkout can read the board (`board`) and bring a worktree to the front for you (`focus_worktree`). Agents running on SSH hosts can reach it too: run `bench: install mcp on host` once for each host.
+Bench runs an MCP server, `bench_mcp`, so the agents in your terminals can use the editor they are sitting in. They can list your projects, create a worktree, read the open files and the active editor, read diagnostics, and open an HTML file. A lead agent in the main checkout can read the board (`board`), bring a worktree to the front for you (`focus_worktree`), and delete a finished one once you confirm it in Bench (`delete_worktree`). Agents running on SSH hosts can reach it too: run `bench: install mcp on host` once for each host.
 
 ## A browser in a tab
 

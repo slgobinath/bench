@@ -35,7 +35,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use util::ResultExt as _;
 use workspace::{MultiWorkspace, Toast, Workspace, notifications::NotificationId};
-use worktree_panel::{BoardEntry, BoardView, ProjectListing, WorktreePanel};
+use worktree_panel::{BoardEntry, BoardView, ProjectListing, WorktreeDeletion, WorktreePanel};
 
 /// How many characters of a selection are returned. A whole-file selection in
 /// a large file would otherwise be the entire response.
@@ -84,6 +84,7 @@ pub fn init(cx: &mut App) {
         server.add_tool(CreateWorktree);
         server.add_tool(Board);
         server.add_tool(FocusWorktree);
+        server.add_tool(DeleteWorktree);
         server.add_tool(GetActiveEditor);
         server.add_tool(GetOpenFiles);
         server.add_tool(GetDiagnostics);
@@ -643,6 +644,86 @@ impl McpServerTool for FocusWorktree {
             panel.update(cx, |panel, cx| panel.show_worktree(&root, window, cx))
         })??;
         respond(FocusWorktreeOutput { path: root })
+    }
+}
+
+#[derive(Clone)]
+struct DeleteWorktree;
+
+/// Deletes a worktree: its directory, its branch, and the terminals running in
+/// it. Bench asks the user first, in a dialog that names what is deleted,
+/// uncommitted work included, and the call waits for the answer. Use it for a
+/// worktree whose work is done, such as one `board` shows as merged. Pass the
+/// worktree's `path` from `board` or `list_projects`. The repository's own
+/// checkout, and the worktree the caller is working in, cannot be deleted.
+#[derive(Deserialize, JsonSchema)]
+struct DeleteWorktreeInput {
+    worktree: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct DeleteWorktreeOutput {
+    path: PathBuf,
+    /// `false` when the user said no.
+    deleted: bool,
+}
+
+impl McpServerTool for DeleteWorktree {
+    type Input = DeleteWorktreeInput;
+    type Output = DeleteWorktreeOutput;
+
+    const NAME: &'static str = "delete_worktree";
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            title: None,
+            read_only_hint: Some(false),
+            destructive_hint: Some(true),
+            idempotent_hint: Some(false),
+            open_world_hint: Some(false),
+        }
+    }
+
+    async fn run(
+        &self,
+        input: Self::Input,
+        context: ToolContext,
+        cx: &mut AsyncApp,
+    ) -> Result<ToolResponse<Self::Output>> {
+        let root = PathBuf::from(&input.worktree);
+        // Deleting it would end the terminal the caller runs in, and with it
+        // the call waiting on the answer.
+        if context
+            .client_directory
+            .as_deref()
+            .is_some_and(|directory| directory.starts_with(&root))
+        {
+            anyhow::bail!(
+                "{} is the worktree you are working in; it can only be deleted from another one",
+                root.display()
+            );
+        }
+        let (window, panel) = cx
+            .update(|cx| {
+                window_projects(cx)
+                    .into_iter()
+                    .find(|(_, _, projects)| {
+                        projects
+                            .iter()
+                            .flat_map(|project| &project.worktrees)
+                            .any(|worktree| worktree.root.as_deref() == Some(root.as_path()))
+                    })
+                    .map(|(window, panel, _)| (window, panel))
+            })
+            .with_context(|| format!("{} is not a worktree Bench lists", root.display()))?;
+        let deletion = cx.update_window(window.into(), |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.delete_worktree_at(&root, window, cx))
+        })?;
+        let deleted = deletion.await? == WorktreeDeletion::Deleted;
+        respond(DeleteWorktreeOutput {
+            path: root,
+            deleted,
+        })
     }
 }
 

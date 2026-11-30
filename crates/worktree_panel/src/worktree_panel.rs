@@ -237,6 +237,15 @@ pub struct WorktreeListing {
     pub ahead: Option<u32>,
 }
 
+/// What became of a worktree the user was asked to delete.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WorktreeDeletion {
+    Deleted,
+    /// The user said no, to deleting it or to closing a file with unsaved
+    /// changes in it.
+    Declined,
+}
+
 /// What creating a worktree does when a branch of its name already exists.
 #[derive(Clone, Copy)]
 enum ExistingBranch {
@@ -2147,6 +2156,43 @@ impl WorktreePanel {
         })
     }
 
+    /// Deletes a worktree for a caller outside the panel, such as Bench's MCP
+    /// server, through the same dialog the row's menu opens: nothing is
+    /// deleted unless the user says yes. The window comes to the front first,
+    /// since the dialog waits on the user.
+    pub fn delete_worktree_at(
+        &mut self,
+        root: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<WorktreeDeletion>> {
+        let Some(worktree) = self
+            .tree(cx)
+            .into_iter()
+            .flat_map(|row| row.worktrees)
+            .find(|worktree| worktree.root.as_deref() == Some(root))
+        else {
+            return Task::ready(Err(anyhow!(
+                "{} is not a worktree Bench lists",
+                root.display()
+            )));
+        };
+        if worktree.is_main {
+            return Task::ready(Err(anyhow!(
+                "{} is the repository's own checkout, which cannot be deleted",
+                root.display()
+            )));
+        }
+        let Some(repository) = worktree.repository else {
+            return Task::ready(Err(anyhow!(
+                "Bench does not know which repository {} belongs to",
+                root.display()
+            )));
+        };
+        window.activate_window();
+        self.delete_worktree(repository, root.to_path_buf(), worktree.name, window, cx)
+    }
+
     /// The projects the panel lists and their worktrees, for callers outside
     /// the panel.
     pub fn projects(&self, cx: &App) -> Vec<ProjectListing> {
@@ -2423,9 +2469,11 @@ impl WorktreePanel {
         name: SharedString,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<Result<WorktreeDeletion>> {
         let Some(fs) = self.fs(cx) else {
-            return;
+            return Task::ready(Err(anyhow!(
+                "Bench has no file system to delete worktrees with"
+            )));
         };
         let multi_workspace = self.multi_workspace.clone();
         // The project git will be asked about again once this worktree is
@@ -2528,7 +2576,7 @@ impl WorktreePanel {
             let (answer, answered) = futures::channel::oneshot::channel();
             let host = multi_workspace
                 .update(cx, |multi_workspace, _| multi_workspace.workspace().clone())?;
-            cx.update(|window, cx| {
+            let shown = cx.update(|window, cx| {
                 host.update(cx, |host, cx| {
                     host.toggle_modal(window, cx, |_, cx| {
                         DeleteWorktree::new(
@@ -2540,11 +2588,18 @@ impl WorktreePanel {
                             cx,
                         )
                     });
-                });
+                    host.active_modal::<DeleteWorktree>(cx).is_some()
+                })
             })?;
+            // A dialog already open that will not close keeps this one from
+            // opening, which would otherwise read as the user saying no.
+            anyhow::ensure!(
+                shown,
+                "Bench could not ask about deleting “{name}”: close the dialog open in Bench and try again"
+            );
             // Dismissing the dialog drops the sender, which is a no.
             let Ok(close_issue) = answered.await else {
-                return anyhow::Ok(());
+                return Ok(WorktreeDeletion::Declined);
             };
 
             // Closing can stop to ask about unsaved changes, and answering no
@@ -2556,7 +2611,7 @@ impl WorktreePanel {
                 })?
                 .await?;
             if !closed {
-                return anyhow::Ok(());
+                return Ok(WorktreeDeletion::Declined);
             }
 
             // Closing a workspace leaves its terminals' sessions running, and
@@ -2608,15 +2663,11 @@ impl WorktreePanel {
             // looks like the button doing nothing.
             if let Err(error) = removed {
                 log::error!("deleting the worktree {}: {error:#}", root.display());
-                host.update(cx, |host, cx| {
-                    host.show_error(
-                        format!("Could not delete “{name}”: {}", git_reason(&error)),
-                        cx,
-                    );
-                });
+                let message = format!("Could not delete “{name}”: {}", git_reason(&error));
+                host.update(cx, |host, cx| host.show_error(message.clone(), cx));
                 this.update(cx, |this, cx| this.rediscover(project.clone(), cx))
                     .ok();
-                return anyhow::Ok(());
+                return Err(anyhow!(message));
             }
 
             if let Some(branch) = branch {
@@ -2665,9 +2716,8 @@ impl WorktreePanel {
                     });
                 }
             }
-            anyhow::Ok(())
+            Ok(WorktreeDeletion::Deleted)
         })
-        .detach_and_log_err(cx);
     }
 
     /// The menu of a worktree row: opening its Linear issue when it has one,
@@ -2768,7 +2818,8 @@ impl WorktreePanel {
                                 name.clone(),
                                 window,
                                 cx,
-                            );
+                            )
+                            .detach_and_log_err(cx);
                         })
                         .ok();
                     })
@@ -7115,13 +7166,15 @@ pub(crate) mod tests {
                 .expect("a row for the worktree")
         });
         panel.update_in(cx, |panel, window, cx| {
-            panel.delete_worktree(
-                row.repository.clone().expect("a repository"),
-                row.root.clone().expect("a root"),
-                "fix".into(),
-                window,
-                cx,
-            );
+            panel
+                .delete_worktree(
+                    row.repository.clone().expect("a repository"),
+                    row.root.clone().expect("a root"),
+                    "fix".into(),
+                    window,
+                    cx,
+                )
+                .detach_and_log_err(cx);
         });
         cx.run_until_parked();
     }
@@ -7284,6 +7337,48 @@ pub(crate) mod tests {
             "the branch goes with the worktree"
         );
         assert_nothing_left_of_fix(&multi_workspace, &mut cx);
+    }
+
+    /// A caller outside the panel, such as the MCP server, hears what the user
+    /// answered the dialog.
+    #[gpui::test]
+    async fn deleting_from_outside_the_panel_reports_the_answer(cx: &mut TestAppContext) {
+        let (fs, _multi_workspace, _fix, panel, mut cx) =
+            worktree_with_a_nested_repository(cx).await;
+
+        let declined = panel.update_in(&mut cx, |panel, window, cx| {
+            panel.delete_worktree_at(Path::new("/wt/fix"), window, cx)
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(menu::Cancel);
+        assert_eq!(
+            declined.await.expect("asking succeeds"),
+            WorktreeDeletion::Declined
+        );
+        assert!(fs.is_dir(Path::new("/wt/fix")).await, "a no keeps it");
+
+        let deleted = panel.update_in(&mut cx, |panel, window, cx| {
+            panel.delete_worktree_at(Path::new("/wt/fix"), window, cx)
+        });
+        confirm_delete(&mut cx);
+        assert_eq!(
+            deleted.await.expect("deleting succeeds"),
+            WorktreeDeletion::Deleted
+        );
+        assert!(!fs.is_dir(Path::new("/wt/fix")).await);
+    }
+
+    #[gpui::test]
+    async fn the_main_checkout_cannot_be_deleted_from_outside_the_panel(
+        cx: &mut TestAppContext,
+    ) {
+        let (_fs, _multi_workspace, _fix, panel, mut cx) =
+            worktree_with_a_nested_repository(cx).await;
+
+        let refused = panel.update_in(&mut cx, |panel, window, cx| {
+            panel.delete_worktree_at(Path::new("/outer"), window, cx)
+        });
+        assert!(refused.await.is_err());
     }
 
     fn delete_question(
