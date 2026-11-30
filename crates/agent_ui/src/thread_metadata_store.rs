@@ -646,10 +646,11 @@ impl ThreadMetadataStore {
         path_list: &PathList,
         remote_connection: Option<&'a RemoteConnectionOptions>,
     ) -> impl Iterator<Item = &'a ThreadMetadata> + 'a {
+        let path_list = path_list.clone();
         self.threads_by_main_paths
-            .get(path_list)
-            .into_iter()
-            .flatten()
+            .iter()
+            .filter(move |(main_paths, _)| project::project_group_paths(main_paths) == path_list)
+            .flat_map(|(_, ids)| ids)
             .filter_map(|s| self.threads.get(s))
             .filter(|s| !s.archived)
             .filter(move |s| s.matches_remote_connection(remote_connection))

@@ -245,10 +245,11 @@ impl TerminalThreadMetadataStore {
         path_list: &PathList,
         remote_connection: Option<&'a RemoteConnectionOptions>,
     ) -> impl Iterator<Item = &'a TerminalThreadMetadata> + 'a {
+        let path_list = path_list.clone();
         self.terminals_by_main_paths
-            .get(path_list)
-            .into_iter()
-            .flatten()
+            .iter()
+            .filter(move |(main_paths, _)| project::project_group_paths(main_paths) == path_list)
+            .flat_map(|(_, ids)| ids)
             .filter_map(|id| self.terminals.get(id))
             .filter(move |terminal| {
                 same_remote_connection_identity(

@@ -18659,6 +18659,104 @@ async fn test_project_group_keys_match_for_bare_repo_linked_worktrees(
 }
 
 #[gpui::test]
+async fn test_project_group_key_absorbs_clones_kept_inside_a_repository(
+    executor: gpui::BackgroundExecutor,
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(executor);
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "workspace": {
+                ".git": {
+                    "HEAD": "ref: refs/heads/main\n",
+                    "worktrees": {
+                        "feature": {
+                            "commondir": "../..",
+                            "gitdir": "/root/worktrees/feature/.git",
+                        },
+                    },
+                },
+                "repos": {
+                    "app": {
+                        ".git": {
+                            "HEAD": "ref: refs/heads/main\n",
+                            "worktrees": {
+                                "app": {
+                                    "commondir": "../..",
+                                    "gitdir": "/root/worktrees/feature/repos/app/.git",
+                                },
+                            },
+                        },
+                        "main.dart": "",
+                    },
+                },
+            },
+            "worktrees": {
+                "feature": {
+                    ".git": "gitdir: /root/workspace/.git/worktrees/feature\n",
+                    "repos": {
+                        "app": {
+                            ".git": "gitdir: /root/workspace/repos/app/.git/worktrees/app\n",
+                            "main.dart": "",
+                        },
+                    },
+                },
+            },
+        }),
+    )
+    .await;
+
+    let main_with_linked_clone = Project::test(
+        fs.clone(),
+        [
+            path!("/root/workspace").as_ref(),
+            path!("/root/worktrees/feature/repos/app").as_ref(),
+        ],
+        cx,
+    )
+    .await;
+    let linked_with_main_clone = Project::test(
+        fs.clone(),
+        [
+            path!("/root/worktrees/feature").as_ref(),
+            path!("/root/workspace/repos/app").as_ref(),
+        ],
+        cx,
+    )
+    .await;
+    let clone_alone = Project::test(
+        fs,
+        [path!("/root/worktrees/feature/repos/app").as_ref()],
+        cx,
+    )
+    .await;
+    for project in [
+        &main_with_linked_clone,
+        &linked_with_main_clone,
+        &clone_alone,
+    ] {
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+    }
+    cx.run_until_parked();
+
+    for project in [&main_with_linked_clone, &linked_with_main_clone] {
+        assert_eq!(
+            project_group_key_paths(project, cx),
+            vec![PathBuf::from(path!("/root/workspace"))]
+        );
+    }
+    assert_eq!(
+        project_group_key_paths(&clone_alone, cx),
+        vec![PathBuf::from(path!("/root/workspace/repos/app"))]
+    );
+}
+
+#[gpui::test]
 async fn test_project_group_key_groups_nested_linked_worktree_under_main_repo(
     executor: gpui::BackgroundExecutor,
     cx: &mut gpui::TestAppContext,

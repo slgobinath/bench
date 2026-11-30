@@ -6892,14 +6892,17 @@ impl ProjectGroupKey {
     ///
     /// The path list should point to the git main worktree paths for a project.
     pub fn new(host: Option<RemoteConnectionOptions>, paths: PathList) -> Self {
-        Self { paths, host }
+        Self {
+            paths: project_group_paths(&paths),
+            host,
+        }
     }
 
     pub fn from_project(project: &Project, cx: &App) -> Self {
         let paths = project.worktree_paths(cx);
         let host = project.remote_connection_options(cx);
         Self {
-            paths: paths.main_worktree_path_list().clone(),
+            paths: project_group_paths(paths.main_worktree_path_list()),
             host,
         }
     }
@@ -6909,7 +6912,7 @@ impl ProjectGroupKey {
         host: Option<RemoteConnectionOptions>,
     ) -> Self {
         Self {
-            paths: paths.main_worktree_path_list().clone(),
+            paths: project_group_paths(paths.main_worktree_path_list()),
             host,
         }
     }
@@ -6952,6 +6955,27 @@ impl ProjectGroupKey {
         self.paths == other.paths
             && same_remote_connection_identity(self.host.as_ref(), other.host.as_ref())
     }
+}
+
+/// The paths a project group is keyed by, given a workspace's main worktree
+/// paths.
+///
+/// A repository that keeps clones of other repositories inside its checkout
+/// (`repos/app`, with each of its worktrees holding worktrees of those clones)
+/// is one project, not one per clone. So a main path inside another one is
+/// left out: a clone opened next to the repository, from any of its
+/// worktrees, has its own main checkout inside the repository's.
+pub fn project_group_paths(paths: &PathList) -> PathList {
+    let outermost: Vec<&PathBuf> = paths
+        .ordered_paths()
+        .filter(|path| {
+            !paths
+                .paths()
+                .iter()
+                .any(|outer| outer != *path && path.starts_with(outer))
+        })
+        .collect();
+    PathList::new(&outermost)
 }
 
 pub fn path_suffix(path: &Path, detail: usize) -> String {
