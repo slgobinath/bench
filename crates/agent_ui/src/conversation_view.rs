@@ -802,6 +802,7 @@ pub struct ConversationView {
     saved_submissions: Vec<SavedSubmission>,
     pending_selections: Vec<AgentContextSelection>,
     focus_handle: FocusHandle,
+    source: AgentThreadSource,
     notifications: Vec<WindowHandle<AgentNotification>>,
     notification_subscriptions: HashMap<WindowHandle<AgentNotification>, Vec<Subscription>>,
     auth_task: Option<Task<()>>,
@@ -1142,6 +1143,7 @@ impl ConversationView {
             request_elicitation_form_states: HashMap::default(),
             _subscriptions: subscriptions,
             focus_handle: cx.focus_handle(),
+            source,
         }
     }
 
@@ -3365,6 +3367,14 @@ impl ConversationView {
             return false;
         }
 
+        // The board's lead has no agent panel to be visible in; focus being
+        // in it is the user looking at it.
+        if self.source == AgentThreadSource::Board
+            && self.focus_handle.contains_focused(window, cx)
+        {
+            return true;
+        }
+
         if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
             self.is_visible(&multi_workspace, cx)
         } else {
@@ -3581,6 +3591,13 @@ impl ConversationView {
             subscriptions.push({
                 let dismiss_if_visible = dismiss_if_visible.clone();
                 cx.observe_window_activation(window, move |this, window, cx| {
+                    dismiss_if_visible(this, window, cx);
+                })
+            });
+
+            subscriptions.push({
+                let dismiss_if_visible = dismiss_if_visible.clone();
+                cx.on_focus_in(&self.focus_handle, window, move |this, window, cx| {
                     dismiss_if_visible(this, window, cx);
                 })
             });
@@ -8324,6 +8341,100 @@ pub(crate) mod tests {
         );
     }
 
+    /// The board's lead has no agent panel to be visible in: it is looked at
+    /// while focus is in it.
+    #[gpui::test]
+    async fn test_no_notification_when_board_lead_is_focused(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let (conversation_view, cx) = setup_conversation_view_from(
+            StubAgentServer::default_response(),
+            None,
+            AgentThreadSource::Board,
+            cx,
+        )
+        .await;
+        add_to_workspace(conversation_view.clone(), cx);
+
+        let message_editor = message_editor(&conversation_view, cx);
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Hello", window, cx);
+        });
+        cx.update(|window, cx| {
+            let focus_handle = conversation_view.read(cx).focus_handle.clone();
+            window.focus(&focus_handle, cx);
+        });
+
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        assert!(
+            !cx.windows()
+                .iter()
+                .any(|window| window.downcast::<AgentNotification>().is_some()),
+            "Expected no notification while the conversation has focus"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_notification_dismissed_when_board_lead_is_focused(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let (conversation_view, cx) = setup_conversation_view_from(
+            StubAgentServer::default_response(),
+            None,
+            AgentThreadSource::Board,
+            cx,
+        )
+        .await;
+        add_to_workspace(conversation_view.clone(), cx);
+        // Beside the lead, as the board's cards are.
+        let workspace = conversation_view.read_with(cx, |view, _| view.workspace.clone());
+        let beside = cx.update(|_, cx| cx.new(workspace::item::test::TestItem::new));
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.split_item(
+                    workspace::SplitDirection::Right,
+                    Box::new(beside.clone()),
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.update(|window, cx| {
+            let focus_handle = beside.focus_handle(cx);
+            window.focus(&focus_handle, cx);
+        });
+
+        let message_editor = message_editor(&conversation_view, cx);
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Hello", window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        assert!(
+            cx.windows()
+                .iter()
+                .any(|window| window.downcast::<AgentNotification>().is_some()),
+            "Expected a notification while focus is beside the lead"
+        );
+
+        cx.update(|window, cx| {
+            let focus_handle = message_editor.focus_handle(cx);
+            window.focus(&focus_handle, cx);
+        });
+        cx.run_until_parked();
+
+        assert!(
+            !cx.windows()
+                .iter()
+                .any(|window| window.downcast::<AgentNotification>().is_some()),
+            "Expected the notification to close once the lead is focused"
+        );
+    }
+
     #[gpui::test]
     async fn test_notification_still_works_when_window_inactive(cx: &mut TestAppContext) {
         init_test(cx);
@@ -9388,6 +9499,16 @@ pub(crate) mod tests {
         initial_content: Option<AgentInitialContent>,
         cx: &mut TestAppContext,
     ) -> (Entity<ConversationView>, &mut VisualTestContext) {
+        setup_conversation_view_from(agent, initial_content, AgentThreadSource::AgentPanel, cx)
+            .await
+    }
+
+    async fn setup_conversation_view_from(
+        agent: impl AgentServer + 'static,
+        initial_content: Option<AgentInitialContent>,
+        source: AgentThreadSource,
+        cx: &mut TestAppContext,
+    ) -> (Entity<ConversationView>, &mut VisualTestContext) {
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
         let (multi_workspace, cx) =
@@ -9414,7 +9535,7 @@ pub(crate) mod tests {
                     workspace.downgrade(),
                     project,
                     Some(thread_store),
-                    AgentThreadSource::AgentPanel,
+                    source,
                     window,
                     cx,
                 )
