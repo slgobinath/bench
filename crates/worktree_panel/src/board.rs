@@ -41,7 +41,7 @@ use workspace::Workspace;
 use workspace::item::{Item, ItemEvent};
 
 use crate::{
-    WorktreePanel, WorktreeRow, edited_ago, nested_worktrees, parse_status, pull_requests_by_branch,
+    SortBy, WorktreePanel, WorktreeRow, edited_ago, nested_worktrees, parse_status, pull_requests_by_branch,
 };
 
 actions!(
@@ -66,6 +66,11 @@ const LEAD_FIRST_PROMPT: &str = "Use the lead skill: what needs me?";
 
 /// The lead's column, beside the cards.
 const LEAD_WIDTH: f32 = 460.;
+
+/// A card's question or recap is cut to this many lines, and takes them up
+/// when it is shorter or absent, so that every card is the same height.
+const SUMMARY_LINES: usize = 2;
+const SUMMARY_LINE_HEIGHT: f32 = 14.;
 
 pub(crate) fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
@@ -467,35 +472,29 @@ impl BoardView {
                             .color(state.map_or(Color::Muted, agent_state_color)),
                     ),
             )
-            .when_some(card.question.clone(), |this, question| {
-                this.child(
-                    div()
-                        .px_1p5()
-                        .py_1()
-                        .rounded_sm()
-                        .border_1()
+            .child({
+                let summary = div()
+                    .h(rems_from_px(SUMMARY_LINE_HEIGHT * SUMMARY_LINES as f32))
+                    .overflow_hidden()
+                    .text_ui_xs(cx)
+                    .line_height(rems_from_px(SUMMARY_LINE_HEIGHT))
+                    .line_clamp(SUMMARY_LINES)
+                    .text_ellipsis();
+                match (card.question.clone(), card.recap.clone()) {
+                    (Some(question), _) => summary
+                        .pl_1p5()
+                        .border_l_2()
                         .border_color(status.warning_border)
-                        .bg(status.warning_background)
-                        .child(
-                            Label::new(question)
-                                .size(LabelSize::XSmall)
-                                .color(Color::Warning),
-                        ),
-                )
-            })
-            .when(card.question.is_none(), |this| {
-                this.when_some(card.recap.clone(), |this, recap| {
-                    this.child(
-                        Label::new(recap)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                })
+                        .text_color(status.warning)
+                        .child(question),
+                    (None, Some(recap)) => summary.text_color(colors.text_muted).child(recap),
+                    (None, None) => summary,
+                }
             })
             .child(
                 h_flex()
                     .gap_3()
-                    .flex_wrap()
+                    .overflow_hidden()
                     .child(
                         Label::new(match (ahead, changes) {
                             (0, 0) => "No commits or changes".to_string(),
@@ -504,20 +503,25 @@ impl BoardView {
                             (ahead, changes) => format!("{ahead} commits · {changes} changes"),
                         })
                         .size(LabelSize::XSmall)
-                        .color(Color::Muted),
+                        .color(Color::Muted)
+                        .single_line(),
                     )
+                    // Before the pull requests: the line is cut off rather
+                    // than wrapped, and what to do next matters more.
+                    .children(card.hints.iter().map(|hint| {
+                        Label::new(hint.clone())
+                            .size(LabelSize::XSmall)
+                            .color(Color::Warning)
+                            .single_line()
+                    }))
                     .children(card.checkouts.iter().filter_map(|checkout| {
                         let state = checkout.pull_request?;
                         Some(
                             Label::new(format!("{} PR {}", checkout.name, state.label()))
                                 .size(LabelSize::XSmall)
-                                .color(pull_request_color(state)),
+                                .color(pull_request_color(state))
+                                .single_line(),
                         )
-                    }))
-                    .children(card.hints.iter().map(|hint| {
-                        Label::new(hint.clone())
-                            .size(LabelSize::XSmall)
-                            .color(Color::Warning)
                     })),
             )
             .into_any_element()
@@ -586,16 +590,16 @@ impl BoardView {
             .collect()
     }
 
-    /// The cards, those waiting on you first, then those at work, then the
-    /// rest by when their agent was last active.
+    /// The cards, in [`sort_worktrees`] order.
     fn cards(&self, cx: &App) -> Vec<Card> {
         let tracker = AgentTracker::try_global(cx);
         let agents = tracker
             .as_ref()
             .map(|tracker| tracker.read(cx).agents())
             .unwrap_or_default();
-        let mut cards: Vec<Card> = self
-            .worktrees(cx)
+        let mut worktrees = self.worktrees(cx);
+        sort_worktrees(&mut worktrees);
+        worktrees
             .into_iter()
             .map(|worktree| {
                 let root = worktree.root.clone();
@@ -646,16 +650,26 @@ impl BoardView {
                     worktree,
                 }
             })
-            .collect();
-        cards.sort_by(|a, b| {
-            b.agents
+            .collect()
+    }
+}
+
+/// Those waiting on you first, then those at work, then the rest by when they
+/// were last worked on: by an agent, or by anyone editing or committing, so
+/// that a worktree with no agent in it is not left at the bottom however
+/// recently you worked in it.
+fn sort_worktrees(worktrees: &mut [WorktreeRow]) {
+    worktrees.sort_by(|a, b| {
+        let busy = |worktree: &WorktreeRow| {
+            worktree
+                .agents
                 .state()
                 .filter(|state| *state != AgentState::Idle)
-                .cmp(&a.agents.state().filter(|state| *state != AgentState::Idle))
-                .then_with(|| b.worktree.last_active.cmp(&a.worktree.last_active))
-        });
-        cards
-    }
+        };
+        busy(b)
+            .cmp(&busy(a))
+            .then_with(|| SortBy::RecentWork.recency(b).cmp(&SortBy::RecentWork.recency(a)))
+    });
 }
 
 /// What a worktree's work needs next, in words a card can show.
@@ -926,6 +940,8 @@ impl Item for BoardView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{a_worktree_row, at};
+    use util::path_list::PathList;
 
     fn checkout(name: &str, ahead: u32, pull_request: Option<PullRequestState>) -> BoardCheckout {
         BoardCheckout {
@@ -964,6 +980,48 @@ mod tests {
         assert_eq!(
             hints(&agents(2), &checkouts, false),
             vec!["2 agents here", "service has commits but no pull request"]
+        );
+    }
+
+    /// Busy agents lead; the rest go by when they were last worked on, with or
+    /// without an agent.
+    #[test]
+    fn cards_go_by_what_is_busy_then_what_was_worked_on_last() {
+        let key = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/src/project")]));
+        let mut working = a_worktree_row(&key, "working", false);
+        working.agents.working = 1;
+        working.last_active = at(10);
+        let mut agent_lately = a_worktree_row(&key, "agent-lately", false);
+        agent_lately.agents.idle = 1;
+        agent_lately.last_active = at(40);
+        let mut edited_lately = a_worktree_row(&key, "edited-lately", false);
+        edited_lately.status.last_edit = at(50);
+        let mut edited_long_ago = a_worktree_row(&key, "edited-long-ago", false);
+        edited_long_ago.status.last_edit = at(20);
+        let untouched = a_worktree_row(&key, "untouched", false);
+
+        let mut worktrees = vec![
+            untouched,
+            edited_long_ago,
+            agent_lately,
+            edited_lately,
+            working,
+        ];
+        sort_worktrees(&mut worktrees);
+
+        let names: Vec<&str> = worktrees
+            .iter()
+            .map(|worktree| worktree.name.as_ref())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "working",
+                "edited-lately",
+                "agent-lately",
+                "edited-long-ago",
+                "untouched"
+            ]
         );
     }
 

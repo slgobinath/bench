@@ -9076,7 +9076,7 @@ pub(crate) mod tests {
         assert_eq!(plans[1].open, Some(0));
     }
 
-    fn a_worktree_row(key: &ProjectGroupKey, name: &str, is_main: bool) -> WorktreeRow {
+    pub(crate) fn a_worktree_row(key: &ProjectGroupKey, name: &str, is_main: bool) -> WorktreeRow {
         WorktreeRow {
             key: key.clone(),
             workspace: None,
@@ -9118,7 +9118,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn at(seconds: u64) -> Option<SystemTime> {
+    pub(crate) fn at(seconds: u64) -> Option<SystemTime> {
         Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
     }
 
