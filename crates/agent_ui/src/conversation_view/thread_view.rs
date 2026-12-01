@@ -1448,14 +1448,18 @@ impl ThreadView {
     ) {
         match &event.view_event {
             ViewEvent::NewDiff(tool_call_id) => {
-                if AgentSettings::get_global(cx).expand_edit_card {
+                if AgentSettings::get_global(cx).expand_edit_card
+                    && !self.entry_view_state.read(cx).is_collapsed_by_default()
+                {
                     self.entry_view_state.update(cx, |state, _cx| {
                         state.expand_tool_call(tool_call_id.clone());
                     });
                 }
             }
             ViewEvent::NewTerminal(tool_call_id) => {
-                if AgentSettings::get_global(cx).expand_terminal_card {
+                if AgentSettings::get_global(cx).expand_terminal_card
+                    && !self.entry_view_state.read(cx).is_collapsed_by_default()
+                {
                     self.entry_view_state.update(cx, |state, _cx| {
                         state.expand_tool_call(tool_call_id.clone());
                     });

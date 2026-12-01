@@ -1565,14 +1565,17 @@ impl ConversationView {
 
         let action_log = thread.read(cx).action_log().clone();
 
+        let collapsed_by_default = self.source == AgentThreadSource::Board;
         let entry_view_state = cx.new(|_| {
-            EntryViewState::new(
+            let mut entry_view_state = EntryViewState::new(
                 self.workspace.clone(),
                 self.project.downgrade(),
                 self.thread_store.clone(),
                 session_capabilities.clone(),
                 self.agent.agent_id(),
-            )
+            );
+            entry_view_state.set_collapsed_by_default(collapsed_by_default);
+            entry_view_state
         });
 
         let count = thread.read(cx).entries().len();
@@ -12269,6 +12272,89 @@ pub(crate) mod tests {
                     .entry(entry_index)
                     .and_then(|entry| entry.editor_for_patch_hunk(&hunk_buffer)),
                 Some(original_editor),
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_collapsed_by_default_keeps_thinking_and_edits_closed(cx: &mut TestAppContext) {
+        use agent_client_protocol::schema::v2 as acp_v2;
+
+        init_test(cx);
+        cx.update(|cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    expand_edit_card: true,
+                    thinking_display: settings::ThinkingBlockDisplay::Auto,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentThoughtChunk(
+            acp_v1::ContentChunk::new("thinking".into()),
+        )]);
+        let (conversation_view, cx) =
+            setup_full_size_conversation_and_send(connection, "Think first", cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+
+        let auto_expanded = thread_view.update(cx, |view, cx| {
+            view.entry_view_state.update(cx, |state, cx| {
+                state.set_collapsed_by_default(true);
+                state.auto_expand_streaming_thought(view.thread.read(cx), cx)
+            })
+        });
+        assert!(!auto_expanded);
+        thread_view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.entry_view_state
+                    .read(cx)
+                    .thinking_block_state((1, 0), cx),
+                (false, false),
+            );
+        });
+
+        let tool_call_id = acp_v2::ToolCallId::new("collapsed-patch");
+        let patch: acp_v2::ToolCallUpdate = serde_json::from_value(json!({
+            "toolCallId": "collapsed-patch",
+            "title": "Edit file",
+            "kind": "edit",
+            "content": [{
+                "type": "diff",
+                "changes": [{"operation": "modify", "path": "/tmp/collapsed-patch"}],
+                "patch": {
+                    "format": "git_patch",
+                    "text": "diff --git a//tmp/collapsed-patch b//tmp/collapsed-patch\n--- a//tmp/collapsed-patch\n+++ b//tmp/collapsed-patch\n@@ -1 +1 @@\n-old\n+new\n"
+                }
+            }]
+        }))
+        .expect("patch should deserialize");
+        thread
+            .update(cx, |thread, cx| thread.upsert_wire_tool_call(patch, cx))
+            .expect("patch should apply");
+        cx.run_until_parked();
+        thread_view.read_with(cx, |view, cx| {
+            assert!(
+                !view
+                    .entry_view_state
+                    .read(cx)
+                    .is_tool_call_expanded(&tool_call_id)
+            );
+        });
+
+        thread_view.update(cx, |view, cx| {
+            view.entry_view_state.update(cx, |state, cx| {
+                state.toggle_thinking_block_expansion((1, 0), cx);
+            });
+        });
+        thread_view.read_with(cx, |view, cx| {
+            assert_eq!(
+                view.entry_view_state
+                    .read(cx)
+                    .thinking_block_state((1, 0), cx),
+                (true, false),
             );
         });
     }

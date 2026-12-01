@@ -53,6 +53,9 @@ pub struct EntryViewState {
     user_toggled_thinking_blocks: HashSet<(usize, usize)>,
     expanded_compactions: HashSet<usize>,
     expanded_tool_calls: HashSet<acp_v2::ToolCallId>,
+    /// Keeps thinking, terminal and edit cards closed until they are clicked,
+    /// whatever the settings say, for a conversation in a narrow column.
+    collapsed_by_default: bool,
 }
 
 impl EntryViewState {
@@ -75,6 +78,23 @@ impl EntryViewState {
             user_toggled_thinking_blocks: HashSet::default(),
             expanded_compactions: HashSet::default(),
             expanded_tool_calls: HashSet::default(),
+            collapsed_by_default: false,
+        }
+    }
+
+    pub(crate) fn set_collapsed_by_default(&mut self, collapsed_by_default: bool) {
+        self.collapsed_by_default = collapsed_by_default;
+    }
+
+    pub(crate) fn is_collapsed_by_default(&self) -> bool {
+        self.collapsed_by_default
+    }
+
+    fn thinking_display(&self, cx: &App) -> ThinkingBlockDisplay {
+        if self.collapsed_by_default {
+            ThinkingBlockDisplay::AlwaysCollapsed
+        } else {
+            AgentSettings::get_global(cx).thinking_display
         }
     }
 
@@ -123,7 +143,7 @@ impl EntryViewState {
     }
 
     pub(crate) fn auto_expand_streaming_thought(&mut self, thread: &AcpThread, cx: &App) -> bool {
-        let thinking_display = AgentSettings::get_global(cx).thinking_display;
+        let thinking_display = self.thinking_display(cx);
 
         if !matches!(
             thinking_display,
@@ -164,7 +184,7 @@ impl EntryViewState {
     }
 
     pub(crate) fn toggle_thinking_block_expansion(&mut self, key: (usize, usize), cx: &App) {
-        match AgentSettings::get_global(cx).thinking_display {
+        match self.thinking_display(cx) {
             ThinkingBlockDisplay::Auto => {
                 let is_open = self.expanded_thinking_blocks.contains(&key)
                     || self.user_toggled_thinking_blocks.contains(&key);
@@ -214,7 +234,7 @@ impl EntryViewState {
         let is_user_toggled = self.user_toggled_thinking_blocks.contains(&key);
         let is_in_expanded_set = self.expanded_thinking_blocks.contains(&key);
 
-        match AgentSettings::get_global(cx).thinking_display {
+        match self.thinking_display(cx) {
             ThinkingBlockDisplay::Auto => {
                 let is_open = is_user_toggled || is_in_expanded_set;
                 (is_open, false)
