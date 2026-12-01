@@ -83,6 +83,10 @@ const HOST_USAGE_FILE: &str = ".bench/claude-usage.json";
 const HOST_SETTINGS_FILE: &str = ".claude/settings.json";
 const HOST_PREVIOUS_FILE: &str = ".bench/claude-status-line-before-bench.json";
 
+/// Where, from a home, Claude Code keeps its state, which names the account
+/// it is signed in to.
+const CLAUDE_STATE_FILE: &str = ".claude.json";
+
 /// How often the windows are looked over for the hosts their projects are on.
 /// Only a walk over what is in memory, so often enough that a host shows up
 /// soon after its first project is added.
@@ -128,6 +132,9 @@ pub struct ClaudeUsage {
     pub weekly: Option<UsageWindow>,
     /// When Claude Code last reported them.
     pub reported_at: SystemTime,
+    /// The email of the account Claude Code was signed in to when it reported
+    /// them, which is whose plan they are.
+    pub account: Option<SharedString>,
 }
 
 /// The part of the status line's input Bench reads. Claude Code sends a good
@@ -135,6 +142,26 @@ pub struct ClaudeUsage {
 #[derive(Deserialize)]
 struct StatusLineInput {
     rate_limits: Option<RateLimits>,
+}
+
+/// The part of Claude Code's state Bench reads: the signed-in account's
+/// email. The file holds much else, such as every project's history, and no
+/// credentials.
+#[derive(Deserialize)]
+struct ClaudeState {
+    #[serde(rename = "oauthAccount")]
+    oauth_account: Option<OauthAccount>,
+}
+
+#[derive(Deserialize)]
+struct OauthAccount {
+    #[serde(rename = "emailAddress")]
+    email_address: Option<String>,
+}
+
+fn signed_in_email(state: &str) -> Option<SharedString> {
+    let state: ClaudeState = serde_json::from_str(state).ok()?;
+    Some(state.oauth_account?.email_address?.into())
 }
 
 #[derive(Deserialize)]
@@ -178,6 +205,17 @@ pub fn read_if_changed(
             None
         }
     };
+    let usage = usage.map(|usage| {
+        let state_path = paths::home_dir().join(CLAUDE_STATE_FILE);
+        let account = match std::fs::read_to_string(&state_path) {
+            Ok(state) => signed_in_email(&state),
+            Err(error) => {
+                log::debug!("reading {}: {error:#}", state_path.display());
+                None
+            }
+        };
+        ClaudeUsage { account, ..usage }
+    });
     Some((modified, usage))
 }
 
@@ -188,6 +226,7 @@ fn parse(text: &str, reported_at: SystemTime) -> Option<ClaudeUsage> {
         session: limits.five_hour.and_then(RawWindow::into_window),
         weekly: limits.seven_day.and_then(RawWindow::into_window),
         reported_at,
+        account: None,
     };
     (usage.session.is_some() || usage.weekly.is_some()).then_some(usage)
 }
@@ -558,8 +597,11 @@ struct HostReport {
 }
 
 /// Prints the host's clock, when the usage file last changed (or an empty
-/// line), the host's Claude Code settings, a record separator, and the usage
-/// file. `stat -c` is GNU's, `stat -f` the BSDs'.
+/// line), the host's Claude Code settings, a record separator, the usage file,
+/// another record separator, and the signed-in account's email entry from
+/// Claude Code's state. `stat -c` is GNU's, `stat -f` the BSDs'.
+///
+/// The state file is large, so only the email's entry is sent back.
 fn report_script() -> String {
     format!(
         r#"f="$HOME/{HOST_USAGE_FILE}"
@@ -568,6 +610,8 @@ stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo
 cat "$HOME/{HOST_SETTINGS_FILE}" 2>/dev/null
 printf '\036'
 cat "$f" 2>/dev/null
+printf '\036'
+grep -o '"emailAddress": *"[^"]*"' "$HOME/{CLAUDE_STATE_FILE}" 2>/dev/null | head -n 1
 exit 0"#
     )
 }
@@ -575,7 +619,8 @@ exit 0"#
 fn parse_host_report(output: &str, now: SystemTime) -> Option<HostReport> {
     let (host_now, rest) = output.split_once('\n')?;
     let (modified, rest) = rest.split_once('\n')?;
-    let (settings, usage) = rest.split_once('\u{1e}')?;
+    let (settings, rest) = rest.split_once('\u{1e}')?;
+    let (usage, email_entry) = rest.split_once('\u{1e}')?;
     let host_now: i64 = host_now.trim().parse().ok()?;
     let installed = serde_json::from_str::<Map<String, Value>>(settings)
         .ok()
@@ -587,6 +632,11 @@ fn parse_host_report(output: &str, now: SystemTime) -> Option<HostReport> {
         let age = Duration::from_secs(host_now.saturating_sub(modified).max(0) as u64);
         parse(usage, now.checked_sub(age).unwrap_or(now))
     });
+    let account = serde_json::from_str::<OauthAccount>(&format!("{{{}}}", email_entry.trim()))
+        .ok()
+        .and_then(|account| account.email_address)
+        .map(SharedString::from);
+    let usage = usage.map(|usage| ClaudeUsage { account, ..usage });
     Some(HostReport { installed, usage })
 }
 
@@ -1157,7 +1207,16 @@ fn render_details(title: &SharedString, usage: &ClaudeUsage, now: i64) -> impl I
         .unwrap_or_else(|_| "just now".to_owned());
     v_flex()
         .gap_1()
-        .child(Label::new(title.clone()))
+        .child(v_flex().child(Label::new(title.clone())).when_some(
+            usage.account.clone(),
+            |this, account| {
+                this.child(
+                    Label::new(account)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+            },
+        ))
         .child(row("Session", usage.session))
         .child(row("Weekly", usage.weekly))
         .child(
@@ -1321,6 +1380,19 @@ mod tests {
     }
 
     #[test]
+    fn the_signed_in_account_is_read_from_claude_codes_state() {
+        assert_eq!(
+            signed_in_email(
+                r#"{ "projects": {}, "oauthAccount": { "emailAddress": "someone@example.com" } }"#
+            )
+            .as_deref(),
+            Some("someone@example.com")
+        );
+        assert_eq!(signed_in_email(r#"{ "projects": {} }"#), None);
+        assert_eq!(signed_in_email("not json"), None);
+    }
+
+    #[test]
     fn input_without_limits_is_not_usage() {
         assert!(parse(r#"{ "model": { "display_name": "Opus" } }"#, UNIX_EPOCH).is_none());
         assert!(parse(r#"{ "rate_limits": {} }"#, UNIX_EPOCH).is_none());
@@ -1434,6 +1506,18 @@ mod tests {
         std::fs::write(&settings_path, settings_text(&settings).expect("settings"))
             .expect("the settings");
         std::fs::create_dir_all(home.path().join(".bench")).expect("the dir");
+        std::fs::write(
+            home.path().join(CLAUDE_STATE_FILE),
+            r#"{
+  "numStartups": 3,
+  "oauthAccount": {
+    "accountUuid": "0000",
+    "emailAddress": "someone@example.com",
+    "displayName": "Someone"
+  }
+}"#,
+        )
+        .expect("the state");
         run(
             &host_command(),
             r#"{"rate_limits":{"five_hour":{"used_percentage":37,"resets_at":4102444800}}}"#,
@@ -1447,6 +1531,7 @@ mod tests {
             usage.session.map(|window| window.used_percentage),
             Some(37.)
         );
+        assert_eq!(usage.account.as_deref(), Some("someone@example.com"));
         assert!(
             now.duration_since(usage.reported_at)
                 .is_ok_and(|age| age < Duration::from_secs(60)),
