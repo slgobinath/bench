@@ -871,6 +871,14 @@ impl ConversationView {
         })
     }
 
+    /// The id of the agent's session behind this conversation, once it has
+    /// connected, for loading the same session again later.
+    pub fn session_id(&self) -> Option<SharedString> {
+        self.root_session_id
+            .as_ref()
+            .map(|session_id| SharedString::from(session_id.0.clone()))
+    }
+
     pub(crate) fn root_thread(&self, cx: &App) -> Option<Entity<AcpThread>> {
         self.root_thread_view()
             .map(|view| view.read(cx).thread.clone())

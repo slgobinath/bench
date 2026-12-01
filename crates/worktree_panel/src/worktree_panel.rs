@@ -633,7 +633,7 @@ fn set_hidden_projects(hidden: HiddenProjects, cx: &mut App) {
 
 /// What a project is remembered by while it is hidden. The host is part of
 /// it: the same path on two machines is two projects.
-fn project_id(key: &ProjectGroupKey) -> String {
+pub(crate) fn project_id(key: &ProjectGroupKey) -> String {
     let paths = key
         .path_list()
         .ordered_paths()
@@ -6174,7 +6174,7 @@ fn ahead_behind(branch: &str) -> Option<(u32, u32)> {
 /// the width it was last left at. Drag the edge in one worktree, switch to one
 /// that was closed at the time, and the panel jumps. The width belongs to the
 /// panel, so it is kept once, here, under no workspace at all.
-const WIDTH_NAMESPACE: &str = "worktree_panel";
+pub(crate) const WIDTH_NAMESPACE: &str = "worktree_panel";
 const WIDTH_KEY: &str = "width";
 
 /// The width every worktree's panel is using, for as long as the app is
@@ -6253,7 +6253,7 @@ fn directory_name(path: &Path) -> Option<SharedString> {
 }
 
 /// The root directory of the worktree a workspace is showing.
-fn workspace_root(workspace: &Entity<Workspace>, cx: &App) -> Option<PathBuf> {
+pub(crate) fn workspace_root(workspace: &Entity<Workspace>, cx: &App) -> Option<PathBuf> {
     workspace
         .read(cx)
         .project()

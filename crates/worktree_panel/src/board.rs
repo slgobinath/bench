@@ -5,8 +5,9 @@
 //! know whether to make one. The lead agent runs beside the cards, on the
 //! board itself: a Claude Code conversation over ACP in the main checkout,
 //! which reads the board through Bench's MCP server and relays your answers to
-//! the worktrees' agents. It lives as long as the board does and keeps nothing
-//! of its own, so closing the board and opening it again loses nothing.
+//! the worktrees' agents. Its Claude Code session is remembered for the
+//! project, so closing the board or restarting Bench and opening the board
+//! again brings the same conversation back, until it is closed with Close Lead.
 //!
 //! The agent board before it showed what each agent was busy with, and that
 //! did not save the trips. So the board leads with what needs you, and keeps
@@ -34,15 +35,17 @@ use gpui::{
     Task, WeakEntity, Window, actions, prelude::*, px,
 };
 use linear::StateType;
-use project::{Fs, ProjectGroupKey};
+use project::{Fs, Project, ProjectGroupKey};
 use remote::{RemoteClient, RemoteConnectionOptions, SshConnectionOptions, mcp_forward};
 use ui::{Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::Workspace;
-use workspace::item::{Item, ItemEvent};
+use workspace::item::{Item, ItemEvent, SerializableItem};
+use workspace::{ItemId, WorkspaceId};
 
 use crate::{
-    SortBy, WorktreePanel, WorktreeRow, edited_ago, nested_worktrees, parse_status, pull_requests_by_branch,
+    SortBy, WIDTH_NAMESPACE, WorktreePanel, WorktreeRow, edited_ago, nested_worktrees, parse_status,
+    project_id, pull_requests_by_branch, workspace_root,
 };
 
 actions!(
@@ -61,9 +64,13 @@ const REFRESH_EVERY: Duration = Duration::from_secs(300);
 /// several agents finishing together are one scan.
 const RESCAN_AFTER_AGENTS: Duration = Duration::from_secs(30);
 
-/// What the lead agent is asked as it starts, so that it opens with what
-/// needs you. The `lead` skill holds how it reads the board and relays.
-const LEAD_FIRST_PROMPT: &str = "Use the lead skill: what needs me?";
+/// What a new lead's message editor starts with, unsent: reading every
+/// worktree is slow and costly, so the lead waits to be asked. The `lead`
+/// skill holds how it reads the board and relays.
+const LEAD_DRAFT: &str = "Use the lead skill: what needs me?";
+
+/// Where the lead's session is remembered, under the project's id.
+const LEAD_SESSION_KEY_PREFIX: &str = "board_lead_session:";
 
 /// The lead's column, beside the cards.
 const LEAD_WIDTH: f32 = 460.;
@@ -74,6 +81,7 @@ const SUMMARY_LINES: usize = 2;
 const SUMMARY_LINE_HEIGHT: f32 = 14.;
 
 pub(crate) fn init(cx: &mut App) {
+    workspace::register_serializable_item::<BoardView>(cx);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, _: &OpenBoard, window, cx| {
             open(workspace, window, cx);
@@ -116,7 +124,8 @@ fn open(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspa
             };
             let workspace = here.downgrade();
             let board =
-                cx.new(|cx| BoardView::new(panel.downgrade(), workspace, key, root, fs, cx));
+                cx.new(|cx| BoardView::new(workspace, key, root, fs, cx));
+            board.update(cx, |board, cx| board.restore_lead(window, cx));
             here.update(cx, |workspace, cx| {
                 workspace.add_item_to_active_pane(Box::new(board), None, true, window, cx);
             });
@@ -168,7 +177,6 @@ pub struct BoardEntry {
 }
 
 pub struct BoardView {
-    panel: WeakEntity<WorktreePanel>,
     workspace: WeakEntity<Workspace>,
     key: ProjectGroupKey,
     /// The project's main checkout, which the board lives in and does not list.
@@ -180,9 +188,16 @@ pub struct BoardView {
     scanning: Option<Task<()>>,
     /// The lead agent's conversation, once it is started.
     lead: Option<Entity<ConversationView>>,
+    /// The lead's session as last remembered, so that it is written only when
+    /// it changes.
+    lead_session_id: Option<SharedString>,
+    _lead_observation: Option<Subscription>,
     /// Asking whether to install Bench's MCP server on the host before the
     /// lead starts there, and installing it.
     installing_mcp: Option<Task<()>>,
+    /// Waiting for the worktree panel, which a board restored with its
+    /// workspace can be made before, to scan once it is there.
+    _awaiting_panel: Option<Subscription>,
     focus_handle: FocusHandle,
     _poll: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -190,7 +205,6 @@ pub struct BoardView {
 
 impl BoardView {
     fn new(
-        panel: WeakEntity<WorktreePanel>,
         workspace: WeakEntity<Workspace>,
         key: ProjectGroupKey,
         main_root: PathBuf,
@@ -219,8 +233,23 @@ impl BoardView {
                 }
             }
         });
+        let awaiting_panel = workspace
+            .upgrade()
+            .filter(|workspace| workspace.read(cx).panel::<WorktreePanel>(cx).is_none())
+            .map(|workspace| {
+                cx.subscribe(
+                    &workspace,
+                    |this: &mut Self, workspace, event: &workspace::Event, cx| {
+                        if matches!(event, workspace::Event::PanelAdded(_))
+                            && workspace.read(cx).panel::<WorktreePanel>(cx).is_some()
+                        {
+                            this._awaiting_panel = None;
+                            this.refresh(cx);
+                        }
+                    },
+                )
+            });
         let mut this = Self {
-            panel,
             workspace,
             key,
             main_root,
@@ -229,7 +258,10 @@ impl BoardView {
             scanned_at: None,
             scanning: None,
             lead: None,
+            lead_session_id: None,
+            _lead_observation: None,
             installing_mcp: None,
+            _awaiting_panel: awaiting_panel,
             focus_handle: cx.focus_handle(),
             _poll: poll,
             _subscriptions: subscriptions,
@@ -238,9 +270,16 @@ impl BoardView {
         this
     }
 
+    fn panel(&self, cx: &App) -> Option<Entity<WorktreePanel>> {
+        self.workspace
+            .upgrade()?
+            .read(cx)
+            .panel::<WorktreePanel>(cx)
+    }
+
     /// The project's worktrees, the main checkout aside.
     fn worktrees(&self, cx: &App) -> Vec<WorktreeRow> {
-        let Some(panel) = self.panel.upgrade() else {
+        let Some(panel) = self.panel(cx) else {
             return Vec::new();
         };
         panel
@@ -289,7 +328,7 @@ impl BoardView {
     }
 
     fn go_to(&self, destination: Destination, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panel) = self.panel.upgrade() else {
+        let Some(panel) = self.panel(cx) else {
             return;
         };
         let Destination {
@@ -384,23 +423,83 @@ impl BoardView {
         cx.notify();
     }
 
+    /// Brings back the lead the project had when the board was last open.
+    /// It only loads the conversation; it asks the agent nothing.
+    fn restore_lead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let stored = db::kvp::KeyValueStore::global(cx)
+            .scoped(WIDTH_NAMESPACE)
+            .read(&self.lead_session_key())
+            .log_err()
+            .flatten();
+        if let Some(session_id) = stored {
+            self.lead_session_id = Some(session_id.clone().into());
+            self.open_lead_conversation(Some(session_id), window, cx);
+        }
+    }
+
     fn open_lead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(workspace) = self.workspace.upgrade() else {
-            return;
-        };
+        if let Some(lead) = self.open_lead_conversation(None, window, cx) {
+            lead.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    fn open_lead_conversation(
+        &mut self,
+        resume_session_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ConversationView>> {
+        let workspace = self.workspace.upgrade()?;
         let project = workspace.read(cx).project().clone();
+        let draft = resume_session_id.is_none().then(|| LEAD_DRAFT.to_string());
         let lead = agent_ui::new_claude_conversation(
             self.workspace.clone(),
             project,
             &self.main_root,
             "Lead".into(),
-            Some(LEAD_FIRST_PROMPT.to_string()),
+            resume_session_id,
+            draft,
             window,
             cx,
         );
-        lead.focus_handle(cx).focus(window, cx);
-        self.lead = Some(lead);
+        // The session id is known only once Claude Code has connected.
+        self._lead_observation = Some(cx.observe(&lead, |this, lead, cx| {
+            let session_id = lead.read(cx).session_id();
+            if session_id.is_some() && session_id != this.lead_session_id {
+                this.lead_session_id = session_id;
+                this.write_lead_session(cx);
+            }
+        }));
+        self.lead = Some(lead.clone());
         cx.notify();
+        Some(lead)
+    }
+
+    fn close_lead(&mut self, cx: &mut Context<Self>) {
+        self.lead = None;
+        self._lead_observation = None;
+        self.lead_session_id = None;
+        self.write_lead_session(cx);
+        cx.notify();
+    }
+
+    fn lead_session_key(&self) -> String {
+        format!("{LEAD_SESSION_KEY_PREFIX}{}", project_id(&self.key))
+    }
+
+    fn write_lead_session(&self, cx: &mut Context<Self>) {
+        let store = db::kvp::KeyValueStore::global(cx);
+        let key = self.lead_session_key();
+        let session_id = self.lead_session_id.clone();
+        cx.background_spawn(async move {
+            let store = store.scoped(WIDTH_NAMESPACE);
+            match session_id {
+                Some(session_id) => store.write(key, session_id.to_string()).await,
+                None => store.delete(key).await,
+            }
+            .log_err();
+        })
+        .detach();
     }
 
     fn render_header(&self, cards: &[Card], cx: &mut Context<Self>) -> impl IntoElement {
@@ -458,12 +557,9 @@ impl BoardView {
                 Button::new("board-close-lead", "Close Lead")
                     .label_size(LabelSize::Small)
                     .tooltip(Tooltip::text(
-                        "End the lead agent's conversation. It keeps nothing the board doesn't show",
+                        "End the lead agent's conversation. The next lead starts a new one",
                     ))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.lead = None;
-                        cx.notify();
-                    }))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_lead(cx)))
             } else {
                 Button::new("board-start-lead", "Start Lead Agent")
                     .label_size(LabelSize::Small)
@@ -1018,6 +1114,59 @@ impl Item for BoardView {
 
     fn telemetry_event_text(&self) -> Option<&'static str> {
         None
+    }
+}
+
+/// Only the tab is saved with the workspace. The board is the main checkout's,
+/// and its lead's session is kept apart, under the project.
+impl SerializableItem for BoardView {
+    fn serialized_item_kind() -> &'static str {
+        "Board"
+    }
+
+    fn cleanup(
+        _: WorkspaceId,
+        _: Vec<ItemId>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Task<anyhow::Result<()>> {
+        Task::ready(Ok(()))
+    }
+
+    fn deserialize(
+        project: Entity<Project>,
+        workspace: WeakEntity<Workspace>,
+        _: WorkspaceId,
+        _: ItemId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Entity<Self>>> {
+        window.spawn(cx, async move |cx| {
+            cx.update(|window, cx| {
+                let workspace_entity = workspace.upgrade().context("workspace is gone")?;
+                let key = workspace_entity.read(cx).project_group_key(cx);
+                let root = workspace_root(&workspace_entity, cx)
+                    .context("the board's checkout has no folder")?;
+                let fs = project.read(cx).fs().clone();
+                let board = cx.new(|cx| BoardView::new(workspace, key, root, fs, cx));
+                board.update(cx, |board, cx| board.restore_lead(window, cx));
+                Ok(board)
+            })?
+        })
+    }
+
+    fn serialize(
+        &mut self,
+        _: &mut Workspace,
+        _: ItemId,
+        _: bool,
+        _: &mut Context<Self>,
+    ) -> Option<Task<anyhow::Result<()>>> {
+        Some(Task::ready(Ok(())))
+    }
+
+    fn should_serialize(&self, _: &Self::Event) -> bool {
+        false
     }
 }
 

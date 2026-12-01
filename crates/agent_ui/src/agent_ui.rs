@@ -598,8 +598,9 @@ impl Agent {
 }
 
 /// Starts a Claude Code conversation over ACP in `work_dir`, for a view of
-/// its own to show, such as the lead agent beside a project's board, and sends
-/// it `first_prompt` once it connects.
+/// its own to show, such as the lead agent beside a project's board. With
+/// `resume_session_id` it loads that earlier session instead of starting a new
+/// one. `draft` is left in the message editor, unsent.
 ///
 /// It needs nothing from the agent panel, so it works with `disable_ai` on,
 /// which turns the panel off: the conversation has its own connection to
@@ -609,7 +610,8 @@ pub fn new_claude_conversation(
     project: Entity<Project>,
     work_dir: &Path,
     title: SharedString,
-    first_prompt: Option<String>,
+    resume_session_id: Option<String>,
+    draft: Option<String>,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<ConversationView> {
@@ -617,17 +619,18 @@ pub fn new_claude_conversation(
     let server: Rc<dyn agent_servers::AgentServer> =
         Rc::new(agent_servers::CustomAgentServer::new(agent_id.clone()));
     let connection_store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
-    let initial_content = first_prompt.map(|prompt| AgentInitialContent::ContentBlock {
+    let initial_content = draft.map(|prompt| AgentInitialContent::ContentBlock {
         blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(prompt))],
-        auto_submit: true,
+        auto_submit: false,
     });
+    let resume_session_id = resume_session_id.map(acp_v2::SessionId::new);
     let work_dirs = PathList::new(&[work_dir]);
     cx.new(|cx| {
         ConversationView::new(
             server,
             connection_store,
             Agent::Custom { id: agent_id },
-            None,
+            resume_session_id,
             None,
             Some(work_dirs),
             Some(title),
