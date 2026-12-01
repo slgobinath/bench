@@ -6,8 +6,14 @@
 //! that the socket is forwarded again whenever the project reconnects.
 
 use anyhow::{Context as _, Result};
+use gpui::{AppContext as _, AsyncApp, Entity};
 
-use crate::SshConnectionOptions;
+use crate::{Interactive, RemoteClient, SshConnectionOptions};
+
+/// What installing on a host does, for asking the user before doing it.
+pub const INSTALL_DETAIL: &str = "Bench's MCP server is added to Claude Code on the host, and \
+    Bench's MCP socket is forwarded there whenever the host is connected. Any process of your \
+    user on the host can then open pages in Bench's browser and run scripts in them.";
 
 /// The Unix socket on the host that is forwarded to Bench's MCP socket.
 pub fn remote_socket_path() -> String {
@@ -54,4 +60,71 @@ pub fn enable(options: &SshConnectionOptions) -> Result<()> {
     let path = paths::mcp_hosts_path();
     std::fs::write(path, serde_json::to_string_pretty(&hosts)?)
         .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Forwards Bench's MCP socket to the host and registers the host's
+/// `remote_server` as an MCP server with the Claude Code there.
+pub async fn install(
+    client: &Entity<RemoteClient>,
+    ssh_options: &SshConnectionOptions,
+    name: &str,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let server_path = client
+        .read_with(cx, |client, _| client.remote_server_path())
+        .context("could not tell where Bench's server is on the host")?;
+    let remote_socket = remote_socket_path();
+
+    enable(ssh_options)?;
+    client
+        .read_with(cx, |client, cx| {
+            client.forward_socket_to_host(
+                remote_socket.clone(),
+                paths::mcp_socket_path().clone(),
+                cx,
+            )
+        })
+        .await?;
+
+    let arguments = vec![
+        "-lc".to_owned(),
+        // `claude` is rarely on the PATH of a non-interactive shell: its own
+        // installer puts it in `~/.local/bin`.
+        r#"PATH="$HOME/.local/bin:$HOME/.claude/local:$PATH"
+claude mcp remove --scope user bench >/dev/null 2>&1
+exec claude mcp add --scope user bench -- "$@""#
+            .to_owned(),
+        "sh".to_owned(),
+        server_path.clone(),
+        "--mcp-bridge".to_owned(),
+        remote_socket.clone(),
+        "--mcp-host".to_owned(),
+        name.to_owned(),
+    ];
+    let template = client.read_with(cx, |client, _| {
+        client.build_command(
+            Some("sh".to_owned()),
+            &arguments,
+            &std::collections::HashMap::default(),
+            None,
+            None,
+            Interactive::No,
+        )
+    })?;
+    let mut command = util::command::new_command(template.program);
+    command
+        .args(template.args)
+        .envs(template.env)
+        .stdin(util::command::Stdio::null())
+        .kill_on_drop(true);
+    let output = cx
+        .background_spawn(async move { command.output().await })
+        .await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}. To add it yourself, run on the host: claude mcp add --scope user bench -- \
+         {server_path} --mcp-bridge {remote_socket} --mcp-host '{name}'",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
 }

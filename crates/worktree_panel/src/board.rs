@@ -35,6 +35,7 @@ use gpui::{
 };
 use linear::StateType;
 use project::{Fs, ProjectGroupKey};
+use remote::{RemoteClient, RemoteConnectionOptions, SshConnectionOptions, mcp_forward};
 use ui::{Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::Workspace;
@@ -179,6 +180,9 @@ pub struct BoardView {
     scanning: Option<Task<()>>,
     /// The lead agent's conversation, once it is started.
     lead: Option<Entity<ConversationView>>,
+    /// Asking whether to install Bench's MCP server on the host before the
+    /// lead starts there, and installing it.
+    installing_mcp: Option<Task<()>>,
     focus_handle: FocusHandle,
     _poll: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -225,6 +229,7 @@ impl BoardView {
             scanned_at: None,
             scanning: None,
             lead: None,
+            installing_mcp: None,
             focus_handle: cx.focus_handle(),
             _poll: poll,
             _subscriptions: subscriptions,
@@ -300,8 +305,86 @@ impl BoardView {
         });
     }
 
-    /// Starts the lead agent beside the cards.
+    /// Starts the lead agent beside the cards, first offering to install
+    /// Bench's MCP server on an SSH host that doesn't have it.
     fn start_lead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let remote_client = workspace.read(cx).project().read(cx).remote_client();
+        if let Some(client) = remote_client
+            && let RemoteConnectionOptions::Ssh(ssh_options) = client.read(cx).connection_options()
+        {
+            let installed = mcp_forward::is_enabled(&ssh_options).unwrap_or_else(|error| {
+                log::error!("reading the hosts Bench's MCP socket is forwarded to: {error:#}");
+                false
+            });
+            if !installed {
+                self.offer_mcp_install(client, ssh_options, window, cx);
+                return;
+            }
+        }
+        self.open_lead(window, cx);
+    }
+
+    /// The lead runs on the host, where it can only read the board once
+    /// Bench's MCP server is installed there. Without it the lead can only
+    /// say that it can't see the board.
+    fn offer_mcp_install(
+        &mut self,
+        client: Entity<RemoteClient>,
+        ssh_options: SshConnectionOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = client.read(cx).connection_options().display_name();
+        let detail = format!(
+            "The lead runs on {name}, where Claude Code can't reach Bench to read the board. {}",
+            mcp_forward::INSTALL_DETAIL
+        );
+        let answer = window.prompt(
+            gpui::PromptLevel::Info,
+            &format!("Let the lead on {name} read the board?"),
+            Some(&detail),
+            &["Install and Start", "Start Without It", "Cancel"],
+            cx,
+        );
+        self.installing_mcp = Some(cx.spawn_in(window, async move |this, cx| {
+            let start = match answer.await {
+                Ok(0) => match mcp_forward::install(&client, &ssh_options, &name, cx).await {
+                    Ok(()) => true,
+                    Err(error) => {
+                        log::error!("installing Bench's MCP server on {name}: {error:#}");
+                        this.update(cx, |this, cx| {
+                            this.workspace.update(cx, |workspace, cx| {
+                                workspace.show_error(
+                                    format!(
+                                        "Could not install Bench's MCP server on {name}: {error:#}"
+                                    ),
+                                    cx,
+                                )
+                            })
+                        })
+                        .log_err();
+                        false
+                    }
+                },
+                Ok(1) => true,
+                _ => false,
+            };
+            this.update_in(cx, |this, window, cx| {
+                this.installing_mcp = None;
+                if start {
+                    this.open_lead(window, cx);
+                }
+                cx.notify();
+            })
+            .log_err();
+        }));
+        cx.notify();
+    }
+
+    fn open_lead(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
@@ -384,6 +467,7 @@ impl BoardView {
             } else {
                 Button::new("board-start-lead", "Start Lead Agent")
                     .label_size(LabelSize::Small)
+                    .disabled(self.installing_mcp.is_some())
                     .tooltip(Tooltip::text(
                         "Start Claude Code beside the cards, to tell you what needs you and pass your answers on",
                     ))
