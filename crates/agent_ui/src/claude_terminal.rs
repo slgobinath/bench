@@ -286,6 +286,23 @@ fn mention_path(path: &Path, working_directory: &Path, workspace: &Workspace, cx
         .unwrap_or_else(|_| path.to_string_lossy().into_owned())
 }
 
+/// Starts Claude in a new terminal tab in `root`, and returns the terminal once
+/// Claude holds it. For an agent that is asked to start another.
+pub async fn start_claude(
+    workspace: &WeakEntity<Workspace>,
+    root: PathBuf,
+    cx: &mut AsyncWindowContext,
+) -> Result<Entity<Terminal>> {
+    let terminal = launch(workspace, root, cx).await?;
+    wait_for_claude(&terminal, cx).await?;
+    Ok(terminal)
+}
+
+/// Whether Claude is what runs in `terminal`.
+pub fn runs_claude(terminal: &Terminal) -> bool {
+    is_claude(terminal)
+}
+
 /// Opens a terminal in the worktree root, names it, and types the launch
 /// command once the shell is ready.
 async fn launch(

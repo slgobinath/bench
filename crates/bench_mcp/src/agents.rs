@@ -1,0 +1,974 @@
+//! Tools for an agent to start other agents in worktrees, talk to them, wait
+//! for them and read what they did.
+//!
+//! An agent here is Claude Code running in a terminal tab, so the person can
+//! watch any of them and take over. Messages are typed into its composer and
+//! submitted. Claude Code wraps a long paste as pasted content, which the
+//! model is told not to take as instructions, so anything longer than one
+//! line goes in a file under `.bench/` in the worktree and the agent is sent a
+//! line pointing to it.
+//!
+//! What an agent did is read from its transcript, which Bench reads only on
+//! this machine so far, so these tools refuse agents on SSH hosts.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use agent_tracker::activity::{ConversationKind, read_conversation};
+use agent_tracker::{AgentSettings, AgentState, AgentTracker, claude_setup};
+use anyhow::{Context as _, Result};
+use context_server::listener::{McpServerTool, ToolContext, ToolResponse};
+use context_server::types::ToolAnnotations;
+use gpui::{
+    App, AppContext as _, AsyncApp, Entity, EntityId, Global, SharedString, Subscription,
+    SystemNotification, TaskExt as _, WeakEntity,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use settings::Settings as _;
+use terminal::Terminal;
+use util::ResultExt as _;
+
+use crate::{read_only, respond, window_projects};
+
+/// The longest message typed into an agent as it is. Claude Code takes a
+/// paste of a few hundred characters on one line as typed text.
+const MAX_TYPED_MESSAGE: usize = 400;
+
+/// The longest a `wait_for_agent` call waits, which stays under the time
+/// MCP clients give a tool call.
+const MAX_WAIT: Duration = Duration::from_secs(50);
+const WAIT_POLL: Duration = Duration::from_millis(500);
+
+/// How long a new Claude gets to draw its first screen, and how long the
+/// screen has to stay still to count as drawn.
+const FIRST_SCREEN_TIMEOUT: Duration = Duration::from_secs(20);
+const FIRST_SCREEN_SETTLED: Duration = Duration::from_secs(1);
+
+/// How much of a conversation `read_agent` returns at most.
+const MAX_ENTRIES: usize = 100;
+const MAX_ENTRY_CHARS: usize = 4_000;
+
+/// The folder in a worktree that messages and reports go in, which Bench
+/// keeps out of git through the repository's `info/exclude`.
+const BENCH_FOLDER: &str = ".bench";
+
+/// Which agent started which, for the agents the tools started.
+#[derive(Default)]
+struct Lineage {
+    children: HashMap<EntityId, Child>,
+    /// Watches the agents for finished turns to report, from the first child
+    /// started with `report_back`.
+    _tracker: Option<Subscription>,
+}
+
+impl Global for Lineage {}
+
+struct Child {
+    terminal: WeakEntity<Terminal>,
+    /// The agent that started it, when it was started by an agent in one of
+    /// Bench's terminals.
+    parent: Option<Parent>,
+    worktree: PathBuf,
+    report_back: bool,
+    /// The turns reported so far, as a count of prompts.
+    reported_turns: u64,
+}
+
+#[derive(Clone)]
+struct Parent {
+    terminal: WeakEntity<Terminal>,
+    /// The folder the parent works in, where reports for it are written.
+    directory: PathBuf,
+}
+
+fn agent_id(terminal: EntityId) -> String {
+    format!("terminal-{terminal}")
+}
+
+fn parse_agent_id(agent: &str) -> Result<EntityId> {
+    let id = agent
+        .strip_prefix("terminal-")
+        .and_then(|id| id.parse::<u64>().ok())
+        .with_context(|| {
+            format!("“{agent}” is not an agent id; agent ids look like `terminal-42`")
+        })?;
+    Ok(EntityId::from(id))
+}
+
+/// The agent's terminal, refusing what the tools cannot work with yet.
+fn agent_terminal(agent: &str, cx: &App) -> Result<Entity<Terminal>> {
+    let id = parse_agent_id(agent)?;
+    let terminal = AgentTracker::try_global(cx)
+        .and_then(|tracker| tracker.read(cx).terminal(id))
+        .with_context(|| format!("No terminal {agent} is open in Bench"))?;
+    anyhow::ensure!(
+        !terminal.read(cx).is_remote_terminal(),
+        "{agent} is on an SSH host, and Bench can't drive agents there yet"
+    );
+    anyhow::ensure!(
+        agent_ui::runs_claude(terminal.read(cx)),
+        "{agent} is not running Claude Code"
+    );
+    Ok(terminal)
+}
+
+/// The terminal of the agent calling the tool, when it runs in one of Bench's
+/// terminals: the one whose foreground process spawned the MCP bridge.
+fn caller_terminal(context: &ToolContext, cx: &App) -> Option<Entity<Terminal>> {
+    let process = context.client_process?;
+    let tracker = AgentTracker::try_global(cx)?;
+    match tracker
+        .read(cx)
+        .terminals_running(process, context.client_host.is_some(), cx)
+        .as_slice()
+    {
+        [terminal] => Some(terminal.clone()),
+        _ => None,
+    }
+}
+
+/// The prompts the agent has been given so far, which a reply to a message
+/// sent now comes after.
+fn turns(terminal: EntityId, cx: &App) -> u64 {
+    AgentTracker::try_global(cx)
+        .and_then(|tracker| {
+            let tracker = tracker.read(cx);
+            Some(tracker.agent(terminal)?.activity?.prompts)
+        })
+        .unwrap_or(0)
+}
+
+fn state_name(state: AgentState) -> &'static str {
+    match state {
+        AgentState::Idle => "idle",
+        AgentState::Working => "working",
+        AgentState::NeedsInput => "needs_input",
+    }
+}
+
+fn state_of(terminal: EntityId, cx: &App) -> Option<AgentState> {
+    AgentTracker::try_global(cx)?.read(cx).state_for(terminal)
+}
+
+/// Types `message` into the agent and submits it, putting it in a file first
+/// when it is too long to type.
+async fn deliver(
+    terminal: &Entity<Terminal>,
+    worktree: &Path,
+    message: &str,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let message = message.trim();
+    anyhow::ensure!(!message.is_empty(), "The message is empty");
+    let typed = if message.contains('\n') || message.chars().count() > MAX_TYPED_MESSAGE {
+        let id = agent_id(terminal.entity_id());
+        let worktree = worktree.to_path_buf();
+        let message = message.to_owned();
+        let path = cx
+            .background_spawn(async move {
+                write_bench_file(&worktree, "messages", &format!("{id}-"), &message).await
+            })
+            .await?;
+        format!("Read {} and follow it.", path.display())
+    } else {
+        message.to_owned()
+    };
+    terminal.update(cx, |terminal, _| {
+        terminal.paste(&typed);
+        terminal.input(&b"\r"[..]);
+    });
+    Ok(())
+}
+
+/// Writes `contents` to a new file in `.bench/<folder>` of `worktree`, making
+/// sure the repository ignores `.bench/`, and returns its path.
+async fn write_bench_file(
+    worktree: &Path,
+    folder: &str,
+    prefix: &str,
+    contents: &str,
+) -> Result<PathBuf> {
+    exclude_bench_folder(worktree).await.log_err();
+    let directory = worktree.join(BENCH_FOLDER).join(folder);
+    std::fs::create_dir_all(&directory)
+        .with_context(|| format!("creating {}", directory.display()))?;
+    let path = (1..)
+        .map(|number| directory.join(format!("{prefix}{number}.md")))
+        .find(|path| !path.exists())
+        .context("no free file name")?;
+    std::fs::write(&path, contents).with_context(|| format!("writing {}", path.display()))?;
+    Ok(path)
+}
+
+/// Adds `.bench/` to the repository's `info/exclude`, which every worktree of
+/// it shares, unless it is there already.
+async fn exclude_bench_folder(worktree: &Path) -> Result<()> {
+    let output = util::command::new_command("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"])
+        .output()
+        .await
+        .context("running git")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{} is not in a git repository: {}",
+        worktree.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let line = format!("/{BENCH_FOLDER}/");
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(existing) => existing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    if existing.lines().any(|existing| existing.trim() == line) {
+        return Ok(());
+    }
+    if let Some(directory) = path.parent() {
+        std::fs::create_dir_all(directory)
+            .with_context(|| format!("creating {}", directory.display()))?;
+    }
+    let separator = if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    std::fs::write(&path, format!("{existing}{separator}{line}\n"))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Waits for a Claude that has just started to draw a screen that stays put,
+/// and says whether that screen is the folder trust dialog, which a message
+/// typed into would answer "No, exit".
+async fn wait_for_first_screen(terminal: &Entity<Terminal>, cx: &mut AsyncApp) -> bool {
+    let started = Instant::now();
+    let mut last = String::new();
+    let mut still_since = Instant::now();
+    while started.elapsed() < FIRST_SCREEN_TIMEOUT {
+        cx.background_executor().timer(WAIT_POLL).await;
+        let screen = terminal.read_with(cx, |terminal, _| {
+            terminal.last_n_non_empty_lines(40).join("\n")
+        });
+        if screen != last {
+            last = screen;
+            still_since = Instant::now();
+        } else if !last.is_empty() && still_since.elapsed() >= FIRST_SCREEN_SETTLED {
+            break;
+        }
+    }
+    last.to_lowercase().contains("trust this folder")
+}
+
+#[derive(Clone)]
+pub(crate) struct StartAgent;
+
+/// Starts Claude Code in a new terminal tab in a worktree on this machine and
+/// gives it `message`, then returns without waiting for it to finish. The
+/// person can watch the agent in its tab and take over at any time.
+///
+/// A message longer than one line is written to a file under `.bench/` in the
+/// worktree and the agent is told to read it, so write a complete brief: the
+/// goal, what is done already, constraints, and what to hand back.
+///
+/// With `report_back` (the default), each time the agent finishes a turn
+/// Bench writes its reply to `.bench/reports/` in your folder and tells you
+/// where, even if you have ended your own turn. Use `wait_for_agent` to wait
+/// for it instead. The agent's permission prompts go to the person, not to
+/// you.
+///
+/// `bench: set up Claude` must have been run, and at most the number of
+/// agents set in `agents.max_running_agents` may run at once.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct StartAgentInput {
+    /// The worktree's directory, as `list_projects` or `board` gives it.
+    worktree: String,
+    /// The task for the agent.
+    message: String,
+    /// Have Bench tell you each time the agent finishes a turn. Defaults to
+    /// true.
+    #[serde(default)]
+    report_back: Option<bool>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct StartAgentOutput {
+    /// The agent's id, for the other agent tools.
+    agent: String,
+    /// Pass it to `wait_for_agent` as `after_turn` to wait for the reply to
+    /// this message.
+    turn: u64,
+}
+
+impl McpServerTool for StartAgent {
+    type Input = StartAgentInput;
+    type Output = StartAgentOutput;
+
+    const NAME: &'static str = "start_agent";
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            title: None,
+            read_only_hint: Some(false),
+            destructive_hint: Some(false),
+            idempotent_hint: Some(false),
+            open_world_hint: Some(false),
+        }
+    }
+
+    async fn run(
+        &self,
+        input: Self::Input,
+        context: ToolContext,
+        cx: &mut AsyncApp,
+    ) -> Result<ToolResponse<Self::Output>> {
+        let root = PathBuf::from(&input.worktree);
+        let set_up = cx
+            .background_spawn(async { claude_setup::is_set_up() })
+            .await;
+        anyhow::ensure!(
+            set_up,
+            "Claude Code isn't set up for Bench's agents on this machine. Ask the person to \
+             run `bench: set up Claude` from the command palette."
+        );
+
+        let (window, panel, parent) = cx.update(|cx| {
+            let running = AgentTracker::try_global(cx)
+                .map_or(0, |tracker| tracker.read(cx).summary().total());
+            let limit = AgentSettings::get_global(cx).max_running_agents;
+            anyhow::ensure!(
+                running < limit,
+                "{running} agents are running, and `agents.max_running_agents` allows {limit}. \
+                 Wait for one to finish, or ask the person to raise the limit."
+            );
+            let (window, panel) = window_projects(cx)
+                .into_iter()
+                .find(|(_, _, projects)| {
+                    projects
+                        .iter()
+                        .flat_map(|project| &project.worktrees)
+                        .any(|worktree| worktree.root.as_deref() == Some(root.as_path()))
+                })
+                .map(|(window, panel, _)| (window, panel))
+                .with_context(|| format!("{} is not a worktree Bench lists", root.display()))?;
+            let parent = caller_terminal(&context, cx).map(|terminal| Parent {
+                terminal: terminal.downgrade(),
+                directory: context.client_directory.clone().unwrap_or_default(),
+            });
+            anyhow::Ok((window, panel, parent))
+        })?;
+
+        let workspace = cx
+            .update_window(window.into(), |_, window, cx| {
+                panel.update(cx, |panel, cx| panel.worktree_workspace(&root, window, cx))
+            })??
+            .await?;
+        let remote = workspace.read_with(cx, |workspace, cx| {
+            workspace.project().read(cx).is_via_remote_server()
+        });
+        anyhow::ensure!(
+            !remote,
+            "{} is on an SSH host, and Bench can't start agents there yet",
+            root.display()
+        );
+
+        let terminal = cx
+            .update_window(window.into(), |_, window, cx| {
+                let workspace = workspace.downgrade();
+                let root = root.clone();
+                window.spawn(cx, async move |cx| {
+                    agent_ui::start_claude(&workspace, root, cx).await
+                })
+            })?
+            .await?;
+        let id = terminal.entity_id();
+        let agent = agent_id(id);
+
+        anyhow::ensure!(
+            !wait_for_first_screen(&terminal, cx).await,
+            "Claude started as {agent} but is asking the person whether to trust {}. It has not \
+             been given the message; ask the person to answer it, or to run `bench: set up \
+             Claude` with the project open, which trusts every project open in Bench and their \
+             worktrees.",
+            root.display()
+        );
+
+        let report_back = input.report_back.unwrap_or(true);
+        cx.update(|cx| {
+            register_child(
+                Child {
+                    terminal: terminal.downgrade(),
+                    parent,
+                    worktree: root.clone(),
+                    report_back,
+                    reported_turns: 0,
+                },
+                cx,
+            )
+        });
+
+        let turn = cx.update(|cx| turns(id, cx));
+        deliver(&terminal, &root, &input.message, cx).await?;
+        respond(StartAgentOutput { agent, turn })
+    }
+}
+
+fn register_child(child: Child, cx: &mut App) {
+    if child.report_back
+        && cx
+            .try_global::<Lineage>()
+            .is_none_or(|lineage| lineage._tracker.is_none())
+        && let Some(tracker) = AgentTracker::try_global(cx)
+    {
+        let subscription = cx.observe(&tracker, |_, cx| report_finished_turns(cx));
+        cx.default_global::<Lineage>()._tracker = Some(subscription);
+    }
+    let Some(terminal) = child.terminal.upgrade() else {
+        return;
+    };
+    cx.default_global::<Lineage>()
+        .children
+        .insert(terminal.entity_id(), child);
+}
+
+/// Tells the parent of every `report_back` agent that has finished a turn
+/// since the last report what it wrote back.
+fn report_finished_turns(cx: &mut App) {
+    let Some(tracker) = AgentTracker::try_global(cx) else {
+        return;
+    };
+    let Some(lineage) = cx.try_global::<Lineage>() else {
+        return;
+    };
+    let mut reports = Vec::new();
+    for (id, child) in &lineage.children {
+        if !child.report_back {
+            continue;
+        }
+        let tracker = tracker.read(cx);
+        let Some(agent) = tracker.agent(*id) else {
+            continue;
+        };
+        let Some(activity) = agent.activity else {
+            continue;
+        };
+        if agent.state == AgentState::Idle
+            && activity.turn_finished
+            && activity.prompts > child.reported_turns
+        {
+            reports.push((
+                *id,
+                activity.prompts,
+                activity.reply.clone().unwrap_or_default(),
+            ));
+        }
+    }
+
+    for (id, turn, reply) in reports {
+        let Some(child) = cx.default_global::<Lineage>().children.get_mut(&id) else {
+            continue;
+        };
+        child.reported_turns = turn;
+        let worktree = child.worktree.clone();
+        let parent = child.parent.clone();
+        report(id, turn, worktree, reply, parent, cx);
+    }
+
+    cx.default_global::<Lineage>()
+        .children
+        .retain(|_, child| child.terminal.upgrade().is_some());
+}
+
+fn report(
+    child: EntityId,
+    turn: u64,
+    worktree: PathBuf,
+    reply: SharedString,
+    parent: Option<Parent>,
+    cx: &mut App,
+) {
+    let agent = agent_id(child);
+    let worktree_name = worktree
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| worktree.display().to_string());
+    let parent_terminal = parent
+        .as_ref()
+        .and_then(|parent| parent.terminal.upgrade())
+        .filter(|terminal| agent_ui::runs_claude(terminal.read(cx)));
+    let (Some(parent), Some(parent_terminal)) = (parent, parent_terminal) else {
+        cx.show_system_notification(SystemNotification {
+            tag: format!("agent-report:{agent}").into(),
+            title: format!("The agent in {worktree_name} finished").into(),
+            body: "The agent that started it is gone, so nobody was told.".into(),
+            actions: Vec::new(),
+        });
+        return;
+    };
+
+    let contents = format!(
+        "# Turn {turn} of agent {agent}\n\nWorktree: {}\n\n{}\n",
+        worktree.display(),
+        if reply.is_empty() {
+            "(It finished the turn without writing anything back.)"
+        } else {
+            reply.as_ref()
+        }
+    );
+    cx.spawn(async move |cx| {
+        let directory = parent.directory.clone();
+        let prefix = format!("{agent}-turn-{turn}-");
+        let path = cx
+            .background_spawn(async move {
+                write_bench_file(&directory, "reports", &prefix, &contents).await
+            })
+            .await?;
+        parent_terminal.update(cx, |terminal, _| {
+            terminal.paste(&format!(
+                "Agent {agent} in {worktree_name} finished a turn: read {}",
+                path.display()
+            ));
+            terminal.input(&b"\r"[..]);
+        });
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
+}
+
+#[derive(Clone)]
+pub(crate) struct SendToAgent;
+
+/// Sends a message to an agent started with `start_agent`, or to any Claude
+/// running in one of Bench's terminals on this machine. If it is in the middle
+/// of a turn, Claude queues the message and takes it after the turn.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct SendToAgentInput {
+    /// The agent's id, such as `terminal-42`.
+    agent: String,
+    message: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct SendToAgentOutput {
+    /// Pass it to `wait_for_agent` as `after_turn` to wait for the reply to
+    /// this message.
+    turn: u64,
+    /// What the agent was doing when the message was sent: `idle`, `working`
+    /// or `needs_input`.
+    state: Option<&'static str>,
+}
+
+impl McpServerTool for SendToAgent {
+    type Input = SendToAgentInput;
+    type Output = SendToAgentOutput;
+
+    const NAME: &'static str = "send_to_agent";
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            title: None,
+            read_only_hint: Some(false),
+            destructive_hint: Some(false),
+            idempotent_hint: Some(false),
+            open_world_hint: Some(false),
+        }
+    }
+
+    async fn run(
+        &self,
+        input: Self::Input,
+        _context: ToolContext,
+        cx: &mut AsyncApp,
+    ) -> Result<ToolResponse<Self::Output>> {
+        let (terminal, directory, turn, state) = cx.update(|cx| {
+            let terminal = agent_terminal(&input.agent, cx)?;
+            let id = terminal.entity_id();
+            let directory = cx
+                .try_global::<Lineage>()
+                .and_then(|lineage| Some(lineage.children.get(&id)?.worktree.clone()))
+                .or_else(|| terminal.read(cx).working_directory())
+                .context("Bench doesn't know which folder the agent is in")?;
+            anyhow::Ok((terminal, directory, turns(id, cx), state_of(id, cx)))
+        })?;
+        deliver(&terminal, &directory, &input.message, cx).await?;
+        respond(SendToAgentOutput {
+            turn,
+            state: state.map(state_name),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct WaitForAgent;
+
+/// Waits for an agent to finish a turn or to stop for the person, up to
+/// `timeout_seconds` (at most 50). Call it again to keep waiting. Returns the
+/// agent's reply once a turn after `after_turn` has finished, or the question
+/// it is asking the person. An agent waiting on the person needs them: use
+/// `focus_worktree` to show it to them.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct WaitForAgentInput {
+    /// The agent's id, such as `terminal-42`.
+    agent: String,
+    /// The `turn` that `start_agent` or `send_to_agent` returned. Without it,
+    /// any finished turn counts, including one that ended before the call.
+    #[serde(default)]
+    after_turn: Option<u64>,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct WaitForAgentOutput {
+    /// `idle`, `working` or `needs_input`.
+    state: &'static str,
+    /// Whether the call ran out of time with the agent still working.
+    timed_out: bool,
+    /// The agent's reply to its latest prompt, once that turn has finished.
+    reply: Option<String>,
+    /// What the agent is asking the person, while it waits on them, when
+    /// Claude Code's hooks have said.
+    question: Option<String>,
+    /// The agent's latest turn. Pass it as `after_turn` to wait for the next.
+    turn: u64,
+}
+
+impl McpServerTool for WaitForAgent {
+    type Input = WaitForAgentInput;
+    type Output = WaitForAgentOutput;
+
+    const NAME: &'static str = "wait_for_agent";
+
+    fn annotations(&self) -> ToolAnnotations {
+        read_only()
+    }
+
+    async fn run(
+        &self,
+        input: Self::Input,
+        context: ToolContext,
+        cx: &mut AsyncApp,
+    ) -> Result<ToolResponse<Self::Output>> {
+        let timeout = input
+            .timeout_seconds
+            .map_or(MAX_WAIT, Duration::from_secs)
+            .min(MAX_WAIT);
+        let id = cx.update(|cx| {
+            let terminal = agent_terminal(&input.agent, cx)?;
+            let id = terminal.entity_id();
+            if let Some(caller) = caller_terminal(&context, cx) {
+                anyhow::ensure!(
+                    !is_ancestor(id, caller.entity_id(), cx),
+                    "{} started you, directly or through other agents, so waiting for it \
+                     would wait forever. End your turn instead.",
+                    input.agent
+                );
+            }
+            anyhow::Ok(id)
+        })?;
+
+        let started = Instant::now();
+        loop {
+            let output = cx.update(|cx| {
+                let tracker =
+                    AgentTracker::try_global(cx).context("Bench is not tracking agents")?;
+                let tracker = tracker.read(cx);
+                let agent = tracker
+                    .agent(id)
+                    .with_context(|| format!("{} is no longer running Claude", input.agent))?;
+                let activity = agent.activity;
+                let turn = activity.map_or(0, |activity| activity.prompts);
+                let finished = activity.is_some_and(|activity| {
+                    activity.turn_finished
+                        && input.after_turn.is_none_or(|after| activity.prompts > after)
+                });
+                let output = WaitForAgentOutput {
+                    state: state_name(agent.state),
+                    timed_out: false,
+                    reply: activity
+                        .filter(|_| finished)
+                        .and_then(|activity| Some(activity.reply.as_ref()?.to_string())),
+                    question: agent.question.as_ref().map(ToString::to_string),
+                    turn,
+                };
+                let done = agent.state == AgentState::NeedsInput
+                    || (agent.state == AgentState::Idle && finished);
+                anyhow::Ok(done.then_some(output))
+            })?;
+            if let Some(output) = output {
+                return respond(output);
+            }
+            if started.elapsed() >= timeout {
+                let output = cx.update(|cx| {
+                    let tracker = AgentTracker::try_global(cx)?;
+                    let tracker = tracker.read(cx);
+                    let agent = tracker.agent(id)?;
+                    Some(WaitForAgentOutput {
+                        state: state_name(agent.state),
+                        timed_out: true,
+                        reply: None,
+                        question: None,
+                        turn: agent.activity.map_or(0, |activity| activity.prompts),
+                    })
+                });
+                return respond(
+                    output.with_context(|| format!("{} is no longer running Claude", input.agent))?,
+                );
+            }
+            cx.background_executor().timer(WAIT_POLL).await;
+        }
+    }
+}
+
+/// Whether `agent` started `descendant`, directly or through other agents.
+fn is_ancestor(agent: EntityId, descendant: EntityId, cx: &App) -> bool {
+    let Some(lineage) = cx.try_global::<Lineage>() else {
+        return false;
+    };
+    let mut current = descendant;
+    for _ in 0..lineage.children.len() {
+        let Some(parent) = lineage
+            .children
+            .get(&current)
+            .and_then(|child| child.parent.as_ref())
+            .and_then(|parent| parent.terminal.upgrade())
+        else {
+            return false;
+        };
+        if parent.entity_id() == agent {
+            return true;
+        }
+        current = parent.entity_id();
+    }
+    false
+}
+
+#[derive(Clone)]
+pub(crate) struct ReadAgent;
+
+/// Reads an agent's conversation: the prompts it was given, what it wrote
+/// back and the tools it used, oldest first. Pass the `cursor` from the last
+/// call to read on from there; the first call returns the most recent entries.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct ReadAgentInput {
+    /// The agent's id, such as `terminal-42`.
+    agent: String,
+    #[serde(default)]
+    cursor: Option<u64>,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct ReadAgentOutput {
+    entries: Vec<ConversationEntryOutput>,
+    /// How many earlier entries were left out to keep the answer short.
+    skipped: usize,
+    /// Pass it to the next call to read on from here.
+    cursor: u64,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct ConversationEntryOutput {
+    /// `prompt`, `reply` or `tool`.
+    kind: &'static str,
+    text: String,
+}
+
+impl McpServerTool for ReadAgent {
+    type Input = ReadAgentInput;
+    type Output = ReadAgentOutput;
+
+    const NAME: &'static str = "read_agent";
+
+    fn annotations(&self) -> ToolAnnotations {
+        read_only()
+    }
+
+    async fn run(
+        &self,
+        input: Self::Input,
+        _context: ToolContext,
+        cx: &mut AsyncApp,
+    ) -> Result<ToolResponse<Self::Output>> {
+        let path = cx.update(|cx| {
+            let terminal = agent_terminal(&input.agent, cx)?;
+            AgentTracker::try_global(cx)
+                .and_then(|tracker| {
+                    Some(tracker.read(cx).transcript_path(terminal.entity_id())?.to_path_buf())
+                })
+                .with_context(|| {
+                    format!(
+                        "Bench hasn't found {}'s transcript yet; try again in a moment",
+                        input.agent
+                    )
+                })
+        })?;
+        let offset = input.cursor.unwrap_or(0);
+        let (entries, cursor) = cx
+            .background_spawn(async move { read_conversation(&path, offset) })
+            .await?;
+        let skipped = entries.len().saturating_sub(MAX_ENTRIES);
+        let entries = entries
+            .into_iter()
+            .skip(skipped)
+            .map(|entry| ConversationEntryOutput {
+                kind: match entry.kind {
+                    ConversationKind::Prompt => "prompt",
+                    ConversationKind::Reply => "reply",
+                    ConversationKind::ToolCall => "tool",
+                },
+                text: truncate(entry.text, MAX_ENTRY_CHARS),
+            })
+            .collect();
+        respond(ReadAgentOutput {
+            entries,
+            skipped,
+            cursor,
+        })
+    }
+}
+
+fn truncate(text: String, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct InterruptAgent;
+
+/// Stops what an agent is doing, as pressing Escape in its tab does. It
+/// keeps running and waits for its next message. With `descendants`, the
+/// agents it started, and theirs, are interrupted too.
+#[derive(Deserialize, JsonSchema)]
+pub(crate) struct InterruptAgentInput {
+    /// The agent's id, such as `terminal-42`.
+    agent: String,
+    #[serde(default)]
+    descendants: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct InterruptAgentOutput {
+    /// Every agent that was interrupted.
+    interrupted: Vec<String>,
+}
+
+impl McpServerTool for InterruptAgent {
+    type Input = InterruptAgentInput;
+    type Output = InterruptAgentOutput;
+
+    const NAME: &'static str = "interrupt_agent";
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations {
+            title: None,
+            read_only_hint: Some(false),
+            destructive_hint: Some(false),
+            idempotent_hint: Some(true),
+            open_world_hint: Some(false),
+        }
+    }
+
+    async fn run(
+        &self,
+        input: Self::Input,
+        _context: ToolContext,
+        cx: &mut AsyncApp,
+    ) -> Result<ToolResponse<Self::Output>> {
+        let interrupted = cx.update(|cx| {
+            let terminal = agent_terminal(&input.agent, cx)?;
+            let mut terminals = vec![terminal.clone()];
+            if input.descendants {
+                terminals.extend(descendants(terminal.entity_id(), cx));
+            }
+            let mut interrupted = Vec::new();
+            for terminal in terminals {
+                if !agent_ui::runs_claude(terminal.read(cx)) {
+                    continue;
+                }
+                terminal.update(cx, |terminal, _| terminal.input(&b"\x1b"[..]));
+                interrupted.push(agent_id(terminal.entity_id()));
+            }
+            anyhow::Ok(interrupted)
+        })?;
+        respond(InterruptAgentOutput { interrupted })
+    }
+}
+
+/// The agents `agent` started, and the ones they started, while they run.
+fn descendants(agent: EntityId, cx: &App) -> Vec<Entity<Terminal>> {
+    let Some(lineage) = cx.try_global::<Lineage>() else {
+        return Vec::new();
+    };
+    let mut found: Vec<Entity<Terminal>> = Vec::new();
+    let mut parents = vec![agent];
+    while let Some(parent) = parents.pop() {
+        for child in lineage.children.values() {
+            let is_child = child
+                .parent
+                .as_ref()
+                .and_then(|parent| parent.terminal.upgrade())
+                .is_some_and(|terminal| terminal.entity_id() == parent);
+            let Some(terminal) = child.terminal.upgrade() else {
+                continue;
+            };
+            if is_child && !found.iter().any(|known| known.entity_id() == terminal.entity_id()) {
+                parents.push(terminal.entity_id());
+                found.push(terminal);
+            }
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_ids_round_trip() -> Result<()> {
+        let id = EntityId::from(42u64);
+        assert_eq!(parse_agent_id(&agent_id(id))?, id);
+        assert!(parse_agent_id("session-abc").is_err());
+        assert!(parse_agent_id("terminal-").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_entry_is_cut_on_a_character_boundary() {
+        assert_eq!(truncate("héllo".to_owned(), 2), "hé…");
+        assert_eq!(truncate("hi".to_owned(), 2), "hi");
+    }
+
+    #[gpui::test]
+    async fn bench_folder_is_excluded_once(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("failed to create a repository directory");
+        let root = directory.path().to_path_buf();
+        let init = util::command::new_command("git")
+            .arg("init")
+            .arg("-q")
+            .arg(&root)
+            .output()
+            .await
+            .expect("failed to run git");
+        assert!(init.status.success(), "git init failed");
+
+        let first = write_bench_file(&root, "messages", "terminal-1-", "brief")
+            .await
+            .expect("failed to write the first message");
+        let second = write_bench_file(&root, "messages", "terminal-1-", "another")
+            .await
+            .expect("failed to write the second message");
+
+        assert_eq!(first, root.join(".bench/messages/terminal-1-1.md"));
+        assert_eq!(second, root.join(".bench/messages/terminal-1-2.md"));
+        let exclude = std::fs::read_to_string(root.join(".git/info/exclude"))
+            .expect("git init should have written info/exclude");
+        assert_eq!(exclude.matches("/.bench/").count(), 1);
+    }
+}

@@ -1099,7 +1099,10 @@
     // agent in, by skill name, such as {"my-plugin:spec": "planning"}. One of
     // planning, exploring, coding, testing, reviewing, shipping or debugging.
     // Bench guesses from the name for skills not listed here.
-    "skill_phases": {}
+    "skill_phases": {},
+    // How many agents may run at once, on this machine and its SSH hosts
+    // together, before an agent asking Bench to start another is refused.
+    "max_running_agents": 8
   },
   // Bench: the worktree panel.
   "worktree_panel": {

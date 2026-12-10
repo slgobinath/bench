@@ -1493,7 +1493,14 @@ impl WorktreePanel {
                 workspace.active_modal::<OpeningWorktree>(cx)
             });
             let opened = multi_workspace.update(cx, |multi_workspace, cx| {
-                find_or_create_workspace_in_group(multi_workspace, root, key, window, cx)
+                find_or_create_workspace_in_group(
+                    multi_workspace,
+                    root,
+                    key,
+                    OpenMode::Activate,
+                    window,
+                    cx,
+                )
             });
             window
                 .spawn(cx, async move |cx| {
@@ -1784,6 +1791,7 @@ impl WorktreePanel {
                     multi_workspace,
                     root.clone(),
                     key.clone(),
+                    OpenMode::Activate,
                     window,
                     cx,
                 )
@@ -2191,6 +2199,40 @@ impl WorktreePanel {
         };
         window.activate_window();
         self.delete_worktree(repository, root.to_path_buf(), worktree.name, window, cx)
+    }
+
+    /// The workspace showing the worktree at `root`. One the window doesn't
+    /// have open is opened alongside the others, leaving the window showing
+    /// what it showed.
+    pub fn worktree_workspace(
+        &mut self,
+        root: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Task<anyhow::Result<Entity<Workspace>>>> {
+        let worktree = self
+            .tree(cx)
+            .into_iter()
+            .flat_map(|row| row.worktrees)
+            .find(|worktree| worktree.root.as_deref() == Some(root))
+            .with_context(|| format!("{} is not a worktree Bench lists", root.display()))?;
+        if let Some(workspace) = worktree.workspace {
+            return Ok(Task::ready(Ok(workspace)));
+        }
+        let multi_workspace = self
+            .multi_workspace
+            .upgrade()
+            .context("the worktree's window has closed")?;
+        Ok(multi_workspace.update(cx, |multi_workspace, cx| {
+            find_or_create_workspace_in_group(
+                multi_workspace,
+                root.to_path_buf(),
+                worktree.key,
+                OpenMode::Add,
+                window,
+                cx,
+            )
+        }))
     }
 
     /// The projects the panel lists and their worktrees, for callers outside
@@ -5293,6 +5335,7 @@ fn find_or_create_workspace_in_group(
     multi_workspace: &mut MultiWorkspace,
     root: PathBuf,
     key: ProjectGroupKey,
+    open_mode: OpenMode,
     window: &mut Window,
     cx: &mut Context<MultiWorkspace>,
 ) -> Task<anyhow::Result<Entity<Workspace>>> {
@@ -5306,7 +5349,7 @@ fn find_or_create_workspace_in_group(
             remote_connection::connect_with_modal(&connect_from, options, window, cx)
         },
         None,
-        OpenMode::Activate,
+        open_mode,
         None,
         window,
         cx,

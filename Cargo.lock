@@ -464,6 +464,7 @@ dependencies = [
  "serde",
  "serde_json",
  "settings",
+ "sha2",
  "tempfile",
  "terminal",
  "terminal_host",
@@ -2175,6 +2176,7 @@ name = "bench_mcp"
 version = "0.1.0"
 dependencies = [
  "agent_tracker",
+ "agent_ui",
  "anyhow",
  "base64 0.22.1",
  "context_server",
@@ -2192,6 +2194,9 @@ dependencies = [
  "schemars 1.0.4",
  "serde",
  "serde_json",
+ "settings",
+ "tempfile",
+ "terminal",
  "util",
  "workspace",
  "worktree_panel",

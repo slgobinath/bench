@@ -35,6 +35,7 @@ use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use anyhow::{Context as _, Result};
 use gpui::SharedString;
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -190,6 +191,14 @@ pub struct Activity {
     /// The newest recap Claude Code wrote of the session — where it stands and
     /// what comes next — which it writes when the user has been away.
     pub recap: Option<SharedString>,
+    /// What the agent has written back since the last prompt, in full: its
+    /// answer, once the turn is over.
+    pub reply: Option<SharedString>,
+    /// How many prompts the session has been given, which tells a reply to
+    /// the latest one from a reply to an earlier one.
+    pub prompts: u64,
+    /// Whether the turn the latest prompt started has ended.
+    pub turn_finished: bool,
     pub todos: Vec<Todo>,
     /// Oldest first.
     pub subagents: Vec<Subagent>,
@@ -278,8 +287,16 @@ impl Activity {
                     .map(Vec::as_slice)
                     .unwrap_or_default();
                 for block in blocks {
-                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                        self.take_tool_call(block, Path::new(cwd), at, skill_phases);
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("tool_use") => {
+                            self.take_tool_call(block, Path::new(cwd), at, skill_phases)
+                        }
+                        Some("text") => {
+                            if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                self.take_reply(text);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if entry.pointer("/message/stop_reason").and_then(Value::as_str)
@@ -343,6 +360,7 @@ impl Activity {
             self.skill = skill_phase(name, skill_phases).map(|phase| (phase, name.to_owned().into()));
             self.action = None;
             self.prompt = Some(truncate(format!("/{name} {arguments}").trim(), TEXT_KEPT));
+            self.start_turn();
             self.push_feed(at, "Command", format!("/{name}"), true);
             return;
         }
@@ -354,7 +372,25 @@ impl Activity {
         self.skill = None;
         self.action = None;
         self.prompt = Some(truncate(text, TEXT_KEPT));
+        self.start_turn();
         self.push_feed(at, "Prompt", truncate(text, 120), false);
+    }
+
+    fn start_turn(&mut self) {
+        self.prompts += 1;
+        self.reply = None;
+        self.turn_finished = false;
+    }
+
+    fn take_reply(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.reply = Some(match self.reply.take() {
+            Some(reply) => format!("{reply}\n\n{text}").into(),
+            None => text.to_owned().into(),
+        });
     }
 
     fn take_tool_call(
@@ -447,6 +483,7 @@ impl Activity {
     }
 
     fn finish_turn(&mut self, at: SystemTime) {
+        self.turn_finished = true;
         if self.action.take().is_some() {
             self.push_feed(at, "Stop", "Turn finished", false);
         }
@@ -829,6 +866,11 @@ pub struct TranscriptProgress {
 }
 
 impl TranscriptProgress {
+    /// The transcript this has read.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Whether this has read the same transcript as far as `other` has, so
     /// that nothing it shows can have changed.
     pub fn same_as(&self, other: &Self) -> bool {
@@ -879,6 +921,97 @@ pub fn advance_transcript(
     }
     progress.offset += complete as u64 + 1;
     Some(progress)
+}
+
+/// What one entry of a conversation is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConversationKind {
+    /// What the agent was asked.
+    Prompt,
+    /// What the agent wrote back.
+    Reply,
+    /// A tool the agent used, described in a line.
+    ToolCall,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationEntry {
+    pub kind: ConversationKind,
+    pub text: String,
+}
+
+/// The main conversation in the transcript at `path` after byte `offset`, and
+/// the offset to read on from next time. A line still being written is left
+/// for the next read.
+///
+/// Blocking, for a background thread.
+pub fn read_conversation(path: &Path, offset: u64) -> Result<(Vec<ConversationEntry>, u64)> {
+    let appended =
+        read_from(path, offset).with_context(|| format!("reading {}", path.display()))?;
+    let Some(complete) = appended.iter().rposition(|byte| *byte == b'\n') else {
+        return Ok((Vec::new(), offset));
+    };
+    let text = String::from_utf8_lossy(&appended[..=complete]);
+    let mut entries = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        conversation_entries(&entry, &mut entries);
+    }
+    Ok((entries, offset + complete as u64 + 1))
+}
+
+fn conversation_entries(entry: &Value, entries: &mut Vec<ConversationEntry>) {
+    if entry.get("isSidechain").and_then(Value::as_bool) == Some(true)
+        || entry.get("isMeta").and_then(Value::as_bool) == Some(true)
+    {
+        return;
+    }
+    let cwd = Path::new(entry.get("cwd").and_then(Value::as_str).unwrap_or_default());
+    let mut push = |kind, text: &str| {
+        let text = text.trim();
+        if !text.is_empty() {
+            entries.push(ConversationEntry {
+                kind,
+                text: text.to_owned(),
+            });
+        }
+    };
+    match (
+        entry.get("type").and_then(Value::as_str),
+        entry.pointer("/message/content"),
+    ) {
+        (Some("user"), Some(Value::String(text))) => push(ConversationKind::Prompt, text),
+        (Some("user"), Some(Value::Array(blocks))) => {
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(text) = block.get("text").and_then(Value::as_str)
+                {
+                    push(ConversationKind::Prompt, text);
+                }
+            }
+        }
+        (Some("assistant"), Some(Value::Array(blocks))) => {
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(text) = block.get("text").and_then(Value::as_str) {
+                            push(ConversationKind::Reply, text);
+                        }
+                    }
+                    Some("tool_use") => {
+                        let tool = block.get("name").and_then(Value::as_str).unwrap_or_default();
+                        let input = block.get("input").unwrap_or(&Value::Null);
+                        let detail = describe(tool, input, cwd);
+                        push(ConversationKind::ToolCall, &format!("{tool} {detail}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn read_from(path: &Path, offset: u64) -> std::io::Result<Vec<u8>> {
@@ -960,6 +1093,83 @@ mod tests {
         fn phase(&self) -> Option<Phase> {
             self.activity.phase().map(|(phase, _)| phase)
         }
+    }
+
+    #[test]
+    fn a_conversation_is_read_on_from_where_the_last_read_stopped() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("session.jsonl");
+        let lines = [
+            json!({"type": "user", "cwd": "/repo", "message": {"content": "Fix the login"}}),
+            json!({"type": "user", "isMeta": true, "message": {"content": "skill text"}}),
+            json!({"type": "assistant", "cwd": "/repo", "message": {"content": [
+                {"type": "text", "text": "Reading it."},
+                {"type": "tool_use", "name": "Read", "input": {"file_path": "/repo/src/login.rs"}},
+            ]}}),
+            json!({"type": "assistant", "isSidechain": true, "message": {"content": [
+                {"type": "text", "text": "a subagent's own words"},
+            ]}}),
+        ];
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(&path, format!("{text}{{\"type\": \"user\""))?;
+
+        let (entries, offset) = read_conversation(&path, 0)?;
+        let read: Vec<(ConversationKind, &str)> = entries
+            .iter()
+            .map(|entry| (entry.kind, entry.text.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (ConversationKind::Prompt, "Fix the login"),
+                (ConversationKind::Reply, "Reading it."),
+                (ConversationKind::ToolCall, "Read src/login.rs"),
+            ]
+        );
+        assert_eq!(offset, text.len() as u64, "a half-written line is left for later");
+
+        let (entries, again) = read_conversation(&path, offset)?;
+        assert!(entries.is_empty());
+        assert_eq!(again, offset);
+        Ok(())
+    }
+
+    #[test]
+    fn the_reply_to_the_latest_prompt_is_kept_whole() {
+        let mut session = Session::new();
+        let say = |session: &mut Session, text: &str| {
+            session.take(json!({
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": text}]},
+            }));
+        };
+        let end_turn = |session: &mut Session| {
+            session.take(json!({
+                "type": "assistant",
+                "message": {"content": [], "stop_reason": "end_turn"},
+            }));
+        };
+
+        session.prompt("First task");
+        say(&mut session, "Done with the first.");
+        end_turn(&mut session);
+        assert_eq!(session.activity.prompts, 1);
+        assert!(session.activity.turn_finished);
+
+        session.prompt("Second task");
+        assert_eq!(session.activity.reply, None, "a new prompt starts a new reply");
+        assert!(!session.activity.turn_finished);
+        say(&mut session, "Looking into it.");
+        session.read();
+        say(&mut session, "It is fixed.");
+        end_turn(&mut session);
+
+        assert_eq!(session.activity.prompts, 2);
+        assert!(session.activity.turn_finished);
+        assert_eq!(
+            session.activity.reply.as_deref(),
+            Some("Looking into it.\n\nIt is fixed.")
+        );
     }
 
     #[test]

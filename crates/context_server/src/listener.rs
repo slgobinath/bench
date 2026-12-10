@@ -273,6 +273,7 @@ impl McpServer {
                             Ok(params) => {
                                 context.client_directory = Some(params.path);
                                 context.client_host = params.host;
+                                context.client_process = params.process;
                             }
                             Err(error) => log::error!("invalid {CLIENT_DIRECTORY_METHOD}: {error}"),
                         }
@@ -507,6 +508,11 @@ pub struct ClientDirectoryParams {
     /// machine, named as Bench names its connections.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The process that spawned the bridge: the agent itself, such as
+    /// `claude`, whose terminal names the caller among several in one
+    /// directory. Its id is on `host` when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<u32>,
 }
 
 /// What a tool knows about the connection it was called on.
@@ -518,6 +524,9 @@ pub struct ToolContext {
     /// The remote host `client_directory` is on, or `None` when it is on this
     /// machine.
     pub client_host: Option<String>,
+    /// The id of the agent process the client runs in, on `client_host`; see
+    /// [`ClientDirectoryParams::process`].
+    pub client_process: Option<u32>,
 }
 
 #[derive(Debug)]

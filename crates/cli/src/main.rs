@@ -830,7 +830,7 @@ fn mcp_bridge() -> Result<()> {
     let announcement = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "zed/clientDirectory",
-        "params": { "path": directory },
+        "params": { "path": directory, "process": std::os::unix::process::parent_id() },
     });
     let mut socket_writer = stream.try_clone()?;
     writeln!(socket_writer, "{announcement}")?;

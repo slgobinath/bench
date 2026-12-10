@@ -5,7 +5,10 @@
 //! owner can open, and agents reach it through `cli --mcp`, a stdio bridge to
 //! that socket. The bridge tells the server which directory the agent was
 //! started in, which is how the tools default to the worktree the agent is
-//! working in.
+//! working in, and which process it is, which is how a tool knows which agent
+//! called it.
+
+mod agents;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -98,6 +101,11 @@ pub fn init(cx: &mut App) {
         server.add_tool(BrowserPressKey);
         server.add_tool(BrowserEval);
         server.add_tool(BrowserConsoleLogs);
+        server.add_tool(agents::StartAgent);
+        server.add_tool(agents::SendToAgent);
+        server.add_tool(agents::WaitForAgent);
+        server.add_tool(agents::ReadAgent);
+        server.add_tool(agents::InterruptAgent);
         cx.update(|cx| cx.set_global(BenchMcpServer(server)));
         anyhow::Ok(())
     })

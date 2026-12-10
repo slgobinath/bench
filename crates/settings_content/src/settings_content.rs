@@ -777,6 +777,11 @@ pub struct AgentTrackingSettingsContent {
     ///
     /// Default: {}
     pub skill_phases: Option<HashMap<String, AgentPhaseContent>>,
+    /// How many agents may run at once, on this machine and its SSH hosts
+    /// together, before an agent asking Bench to start another is refused.
+    ///
+    /// Default: 8
+    pub max_running_agents: Option<usize>,
 }
 
 /// Bench: a phase of work an agent can be in.

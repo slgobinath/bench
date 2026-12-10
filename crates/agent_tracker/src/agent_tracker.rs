@@ -33,6 +33,7 @@
 pub mod activity;
 pub mod awake;
 pub mod claude_model;
+pub mod claude_setup;
 pub mod claude_usage;
 pub mod hooks;
 mod keep_awake_button;
@@ -72,6 +73,9 @@ pub struct AgentSettings {
     pub keep_awake: bool,
     /// The user's own phases for skills, by name; see [`activity::skill_phase`].
     pub skill_phases: HashMap<String, Phase>,
+    /// How many agents may run at once before another agent's request to
+    /// start one is refused.
+    pub max_running_agents: usize,
 }
 
 impl AgentSettings {
@@ -99,6 +103,7 @@ impl settings::Settings for AgentSettings {
                 .into_iter()
                 .map(|(skill, phase)| (skill, Phase::from(phase)))
                 .collect(),
+            max_running_agents: agents.max_running_agents.unwrap_or(8),
         }
     }
 }
@@ -351,6 +356,7 @@ pub fn init(cx: &mut App) {
     cx.set_global(GlobalAgentTracker(tracker));
     keep_awake_button::init(cx);
     claude_usage::init(cx);
+    claude_setup::init(cx);
 }
 
 impl AgentTracker {
@@ -981,6 +987,45 @@ impl AgentTracker {
             .get(&terminal)
             .filter(|watched| watched.command.is_some())
             .and_then(|watched| watched.model.as_ref()?.model.clone())
+    }
+
+    /// A terminal Bench is watching, while it is open.
+    pub fn terminal(&self, terminal: EntityId) -> Option<Entity<Terminal>> {
+        self.watched.get(&terminal)?.terminal.upgrade()
+    }
+
+    /// The agent in one terminal, if that terminal has one.
+    pub fn agent(&self, terminal: EntityId) -> Option<AgentEntry<'_>> {
+        self.agents()
+            .into_iter()
+            .find(|agent| agent.terminal == Some(terminal))
+    }
+
+    /// The transcript of the agent in one terminal, once it has been found.
+    pub fn transcript_path(&self, terminal: EntityId) -> Option<&Path> {
+        self.watched
+            .get(&terminal)
+            .filter(|watched| watched.command.is_some())
+            .and_then(|watched| Some(watched.transcript.as_ref()?.path()))
+    }
+
+    /// The terminals whose foreground process is `process`: on this machine,
+    /// or with `remote`, on an SSH host, where ids from different hosts can
+    /// coincide.
+    pub fn terminals_running(&self, process: u32, remote: bool, cx: &App) -> Vec<Entity<Terminal>> {
+        self.watched
+            .values()
+            .filter_map(|watched| watched.terminal.upgrade())
+            .filter(|terminal| {
+                let terminal = terminal.read(cx);
+                let foreground = if remote {
+                    terminal.remote_foreground_process_id()
+                } else {
+                    terminal.foreground_process_id()
+                };
+                foreground == Some(process)
+            })
+            .collect()
     }
 
     /// What the agent in one terminal is doing, if that terminal has one.

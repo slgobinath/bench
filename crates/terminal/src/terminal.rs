@@ -3103,6 +3103,17 @@ impl Terminal {
         }
     }
 
+    /// The foreground process's id on the remote host, for a remote terminal
+    /// whose host reports it.
+    pub fn remote_foreground_process_id(&self) -> Option<u32> {
+        if !self.is_remote_terminal {
+            return None;
+        }
+        self.remote_foreground
+            .as_ref()
+            .map(|foreground| foreground.pid)
+    }
+
     /// `None` for a remote terminal, whose processes' ids mean nothing here.
     pub fn foreground_process_id(&self) -> Option<u32> {
         if self.is_remote_terminal {
