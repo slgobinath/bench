@@ -23,7 +23,12 @@ use util::{
     command::new_std_command, get_default_system_shell, get_system_shell, maybe, rel_path::RelPath,
 };
 
-use crate::{Project, ProjectPath};
+use crate::{
+    Project, ProjectPath,
+    environment::{
+        command_in_host_environment, host_computes_environment, without_host_environment,
+    },
+};
 
 pub struct Terminals {
     pub(crate) local_handles: Vec<WeakEntity<terminal::Terminal>>,
@@ -113,10 +118,15 @@ impl Project {
         };
         let path_style = self.path_style(cx);
         let shell_kind = ShellKind::new(&shell, path_style.is_windows());
+        let host_environment = remote_client
+            .as_ref()
+            .is_some_and(|remote_client| host_computes_environment(remote_client.read(cx)));
 
-        // Prepare a task for resolving the environment
-        let env_task =
-            self.resolve_directory_environment(&shell, path.clone(), remote_client.clone(), cx);
+        let env_task = if host_environment {
+            Task::ready(None).shared()
+        } else {
+            self.resolve_directory_environment(&shell, path.clone(), remote_client.clone(), cx)
+        };
 
         // Scope the toolchain lookup to the worktree the terminal is being
         // spawned in. Previously this iterated the active editor's worktree
@@ -142,6 +152,15 @@ impl Project {
         cx.spawn(async move |project, cx| {
             let mut env = env_task.await.unwrap_or_default();
             env.extend(settings.env);
+            env.extend(spawn_task.env.clone());
+            if host_environment && let Some(remote_client) = &remote_client {
+                let directory = path
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned());
+                env = cx
+                    .update(|cx| without_host_environment(remote_client, directory, env, cx))
+                    .await;
+            }
 
             let activation_script = maybe!(async {
                 for toolchain in toolchains {
@@ -176,7 +195,6 @@ impl Project {
                     let (shell, env) = {
                         let to_run =
                             (!activation_script.is_empty()).then(|| format_to_run(&spawn_task));
-                        env.extend(spawn_task.env);
                         match remote_client {
                             Some(remote_client) => match activation_script.clone() {
                                 activation_script if !activation_script.is_empty() => {
@@ -390,16 +408,21 @@ impl Project {
                 .unwrap_or_else(get_default_system_shell),
             None => settings.shell.program(),
         };
-        let env_shell = match &remote_client {
-            Some(_) => shell.clone(),
-            None => get_system_shell(),
-        };
-
         let path_style = self.path_style(cx);
 
-        // Prepare a task for resolving the environment
-        let env_task =
-            self.resolve_directory_environment(&env_shell, path.clone(), remote_client.clone(), cx);
+        // A host that computes the environment itself gets only what Bench adds:
+        // the values would otherwise sit in the local ssh command's arguments,
+        // where any local process can read them.
+        let env_task = if remote_client
+            .as_ref()
+            .is_some_and(|remote_client| host_computes_environment(remote_client.read(cx)))
+        {
+            Task::ready(None).shared()
+        } else if remote_client.is_some() {
+            self.resolve_directory_environment(&shell, path.clone(), remote_client.clone(), cx)
+        } else {
+            self.resolve_directory_environment(&get_system_shell(), path.clone(), None, cx)
+        };
 
         let lang_registry = self.languages.clone();
         cx.spawn(async move |project, cx| {
@@ -795,12 +818,19 @@ cat > "$dir/$1" && printf '%s' "$dir/$1""#;
         let builder = ShellBuilder::new(&shell, is_windows).non_interactive();
         let (command, args) = builder.build(Some(command), &Vec::new());
 
-        let env_task = self.resolve_directory_environment(
-            &shell.program(),
-            path.as_ref().map(|p| Arc::from(&**p)),
-            remote_client.clone(),
-            cx,
-        );
+        let env_task = if remote_client
+            .as_ref()
+            .is_some_and(|remote_client| host_computes_environment(remote_client.read(cx)))
+        {
+            Task::ready(None).shared()
+        } else {
+            self.resolve_directory_environment(
+                &shell.program(),
+                path.as_ref().map(|p| Arc::from(&**p)),
+                remote_client.clone(),
+                cx,
+            )
+        };
 
         cx.spawn(async move |project, cx| {
             let mut env = env_task.await.unwrap_or_default();
@@ -809,7 +839,17 @@ cat > "$dir/$1" && printf '%s' "$dir/$1""#;
             project.update(cx, move |_, cx| {
                 match remote_client {
                     Some(remote_client) => {
-                        let command_template = remote_client.read(cx).build_command(
+                        let remote = remote_client.read(cx);
+                        let (command, args) = command_in_host_environment(
+                            remote,
+                            remote.shell(),
+                            command.clone(),
+                            args.clone(),
+                            &env,
+                            cx,
+                        )
+                        .unwrap_or((command, args));
+                        let command_template = remote.build_command(
                             Some(command),
                             &args,
                             &env,
@@ -878,9 +918,24 @@ fn create_remote_shell(
 ) -> Result<(Shell, HashMap<String, String>)> {
     insert_zed_terminal_env(&mut env, &release_channel::AppVersion::global(cx));
 
+    // Without a program the host runs its login shell, which builds the
+    // environment itself.
     let (program, args) = match spawn_command {
-        Some((program, args)) => (Some(program.clone()), args),
-        None => (None, &Vec::new()),
+        Some((program, args)) => {
+            let remote = remote_client.read(cx);
+            match command_in_host_environment(
+                remote,
+                remote.shell(),
+                program.clone(),
+                args.clone(),
+                &env,
+                cx,
+            ) {
+                Some((program, args)) => (Some(program), args),
+                None => (Some(program.clone()), args.clone()),
+            }
+        }
+        None => (None, Vec::new()),
     };
 
     let command = remote_client.read(cx).build_command(
@@ -926,6 +981,21 @@ fn create_persistent_remote_shell(
         Some((program, program_args)) => {
             args.push(program.clone());
             args.extend(program_args.iter().cloned());
+            // The session inherits the environment of the command that opens
+            // it, so that command is the one run in the host's environment.
+            let remote = remote_client.read(cx);
+            if let Some(remote_server) = remote.remote_server_path()
+                && let Some((_, wrapped)) = command_in_host_environment(
+                    remote,
+                    remote.shell(),
+                    remote_server,
+                    args.clone(),
+                    &env,
+                    cx,
+                )
+            {
+                args = wrapped;
+            }
         }
         None => {
             let Some(shell) = remote_client.read(cx).shell() else {

@@ -9,6 +9,9 @@ use remote::Interactive;
 use crate::{
     InlayHint, InlayHintLabel, ProjectEnvironment, ResolveState,
     debugger::session::SessionQuirks,
+    environment::{
+        command_in_host_environment, host_computes_environment, without_host_environment,
+    },
     project_settings::{DapBinary, ProjectSettings},
     worktree_store::WorktreeStore,
 };
@@ -315,10 +318,26 @@ impl DapStore {
                         definition: Some(definition.to_proto()),
                     });
                 let remote = remote.remote_client.clone();
+                // The host merges the worktree's environment into the binary's.
+                let worktree_path = worktree.read(cx).abs_path().to_string_lossy().into_owned();
 
                 cx.spawn(async move |_, cx| {
                     let response = request.await?;
-                    let binary = DebugAdapterBinary::from_proto(response)?;
+                    let mut binary = DebugAdapterBinary::from_proto(response)?;
+                    let host_environment =
+                        remote.read_with(cx, |remote, _| host_computes_environment(remote));
+                    if host_environment {
+                        binary.envs = cx
+                            .update(|cx| {
+                                without_host_environment(
+                                    &remote,
+                                    Some(worktree_path),
+                                    std::mem::take(&mut binary.envs),
+                                    cx,
+                                )
+                            })
+                            .await;
+                    }
 
                     let port_forwarding;
                     let connection;
@@ -342,10 +361,26 @@ impl DapStore {
                         connection = None;
                     }
 
-                    let command = remote.read_with(cx, |remote, _cx| {
+                    let command = remote.read_with(cx, |remote, cx| {
+                        // The host computed the worktree's environment with its
+                        // login shell, so that is the one it recomputes.
+                        let (command, arguments) = match binary.command {
+                            Some(command) => match command_in_host_environment(
+                                remote,
+                                None,
+                                command.clone(),
+                                binary.arguments.clone(),
+                                &binary.envs,
+                                cx,
+                            ) {
+                                Some((command, arguments)) => (Some(command), arguments),
+                                None => (Some(command), binary.arguments),
+                            },
+                            None => (None, binary.arguments),
+                        };
                         remote.build_command(
-                            binary.command,
-                            &binary.arguments,
+                            command,
+                            &arguments,
                             &binary.envs,
                             binary.cwd.map(|path| path.display().to_string()),
                             port_forwarding,

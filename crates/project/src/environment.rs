@@ -442,3 +442,183 @@ async fn load_direnv_environment(
 
     serde_json::from_str(&output).context("parsing direnv json")
 }
+
+/// `remote_server --with-host-environment [--shell <program>] --direnv <mode>
+/// [--keep <name>]... -- <program> [args...]` runs `program` in the project
+/// environment the host computes for its working directory. Bench launches
+/// commands on a remote host this way instead of sending that environment
+/// along: the values would otherwise sit in the local ssh command's
+/// arguments, which any local process can read.
+pub const HOST_ENVIRONMENT_FLAG: &str = "--with-host-environment";
+
+/// Whether commands on this host can be launched with [`HOST_ENVIRONMENT_FLAG`].
+pub(crate) fn host_computes_environment(remote_client: &RemoteClient) -> bool {
+    remote_client.remote_server_path().is_some() && !remote_client.path_style().is_windows()
+}
+
+/// Wraps `program` so that it runs in the host's own project environment, with
+/// `env` (which the caller sends along) taking precedence. `shell` names the
+/// shell whose environment the host captures, `None` meaning its login shell.
+/// `None` if this host cannot launch commands that way.
+pub(crate) fn command_in_host_environment(
+    remote_client: &RemoteClient,
+    shell: Option<String>,
+    program: String,
+    args: Vec<String>,
+    env: &HashMap<String, String>,
+    cx: &App,
+) -> Option<(String, Vec<String>)> {
+    if !host_computes_environment(remote_client) {
+        return None;
+    }
+    let remote_server = remote_client.remote_server_path()?;
+    let direnv = match ProjectSettings::get_global(cx).load_direnv {
+        DirenvSettings::ShellHook => "shell_hook",
+        DirenvSettings::Direct => "direct",
+        DirenvSettings::Disabled => "disabled",
+    };
+    let mut wrapped = vec![
+        HOST_ENVIRONMENT_FLAG.to_string(),
+        "--direnv".to_string(),
+        direnv.to_string(),
+    ];
+    if let Some(shell) = shell {
+        wrapped.extend(["--shell".to_string(), shell]);
+    }
+    for name in env.keys() {
+        wrapped.extend(["--keep".to_string(), name.clone()]);
+    }
+    wrapped.push("--".to_string());
+    wrapped.push(program);
+    wrapped.extend(args);
+    Some((remote_server, wrapped))
+}
+
+/// Drops the entries of `env` that the host's project environment for
+/// `directory` already holds, so only what Bench itself adds is sent to the
+/// host. The project environment reaches commands through several routes
+/// (task contexts, agent terminals, debug adapters), so it is filtered here, at
+/// the point of launch, rather than at each source.
+pub(crate) fn without_host_environment(
+    remote_client: &Entity<RemoteClient>,
+    directory: Option<String>,
+    mut env: HashMap<String, String>,
+    cx: &App,
+) -> Task<HashMap<String, String>> {
+    let remote_client = remote_client.read(cx);
+    let proto_client = remote_client.proto_client();
+    let directory = directory.unwrap_or_else(|| "/".to_string());
+    let mut shells = vec![Shell::System];
+    if let Some(shell) = remote_client.shell() {
+        shells.push(Shell::Program(shell));
+    }
+    let requests = shells
+        .into_iter()
+        .map(|shell| {
+            proto_client.request(proto::GetDirectoryEnvironment {
+                project_id: REMOTE_SERVER_PROJECT_ID,
+                shell: Some(shell_to_proto(shell)),
+                directory: directory.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
+    cx.background_spawn(async move {
+        for request in requests {
+            match request.await {
+                Ok(response) => {
+                    for (name, value) in response.environment {
+                        if env.get(&name) == Some(&value) {
+                            env.remove(&name);
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::error!("failed to get the host's environment for {directory}: {error:#}")
+                }
+            }
+        }
+        env
+    })
+}
+
+/// Runs the [`HOST_ENVIRONMENT_FLAG`] mode with the arguments that follow the
+/// flag, replacing this process with the command. Returns an exit code only if
+/// that fails.
+#[cfg(unix)]
+pub fn run_with_host_environment(mut args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
+    use std::os::unix::process::CommandExt as _;
+
+    let mut shell = None;
+    let mut direnv = DirenvSettings::Direct;
+    let mut keep = Vec::new();
+    loop {
+        let Some(arg) = args.next() else {
+            eprintln!("{HOST_ENVIRONMENT_FLAG}: missing `-- <program>`");
+            return 2;
+        };
+        let value = match arg.to_str() {
+            Some("--") => break,
+            Some("--shell" | "--direnv" | "--keep") => args.next(),
+            _ => {
+                eprintln!("{HOST_ENVIRONMENT_FLAG}: unexpected argument {arg:?}");
+                return 2;
+            }
+        };
+        let Some(value) = value.and_then(|value| value.into_string().ok()) else {
+            eprintln!("{HOST_ENVIRONMENT_FLAG}: {arg:?} needs a value");
+            return 2;
+        };
+        match arg.to_str() {
+            Some("--shell") => shell = Some(value),
+            Some("--keep") => keep.push(value),
+            _ => {
+                direnv = match value.as_str() {
+                    "shell_hook" => DirenvSettings::ShellHook,
+                    "disabled" => DirenvSettings::Disabled,
+                    _ => DirenvSettings::Direct,
+                }
+            }
+        }
+    }
+    let Some(program) = args.next() else {
+        eprintln!("{HOST_ENVIRONMENT_FLAG}: missing program");
+        return 2;
+    };
+
+    // Capturing the environment overwrites this process's own variables, which
+    // include the ones Bench sent, so those are set aside first.
+    let kept = keep
+        .into_iter()
+        .filter_map(|name| Some((std::env::var_os(&name)?, name)))
+        .collect::<Vec<_>>();
+    let environment = smol::block_on(async {
+        let shell = match shell {
+            Some(shell) => Shell::Program(shell),
+            None => {
+                util::load_login_shell_environment().await?;
+                Shell::System
+            }
+        };
+        let directory: Arc<Path> = std::env::current_dir()?.into();
+        let (tx, _rx) = mpsc::unbounded();
+        load_directory_shell_environment(shell, directory, direnv, tx).await
+    });
+
+    let mut command = std::process::Command::new(&program);
+    command.args(args);
+    match environment {
+        Ok(environment) if !environment.is_empty() => {
+            command.env_clear().envs(environment);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("bench: could not load the project environment: {error:#}");
+        }
+    }
+    for (value, name) in kept {
+        command.env(name, value);
+    }
+    let error = command.exec();
+    eprintln!("bench: could not run {program:?}: {error}");
+    127
+}

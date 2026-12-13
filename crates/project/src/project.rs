@@ -77,7 +77,10 @@ use debugger::{
     session::Session,
 };
 
+pub use environment::HOST_ENVIRONMENT_FLAG;
 pub use environment::ProjectEnvironment;
+#[cfg(unix)]
+pub use environment::run_with_host_environment;
 
 use futures::{
     StreamExt,

@@ -43,10 +43,15 @@ fn main() -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         let mut args = std::env::args_os().skip(1);
-        if args
-            .next()
-            .is_some_and(|flag| flag == terminal_host::OPEN_FLAG)
+        let flag = args.next();
+        // Like `--terminal-open`, the command's own arguments follow this flag.
+        if flag
+            .as_ref()
+            .is_some_and(|flag| flag == project::HOST_ENVIRONMENT_FLAG)
         {
+            std::process::exit(project::run_with_host_environment(args));
+        }
+        if flag.is_some_and(|flag| flag == terminal_host::OPEN_FLAG) {
             let Some(session_id) = args.next().and_then(|id| id.into_string().ok()) else {
                 eprintln!(
                     "usage: remote_server {} <session> [program [args...]]",
