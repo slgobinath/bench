@@ -908,7 +908,19 @@ impl WorktreePanel {
                 workspace: workspace.clone(),
             };
             match groups.iter_mut().find(|(held, _)| held.matches(&key)) {
-                Some((_, open_worktrees)) => open_worktrees.push(open),
+                Some((_, open_worktrees)) => {
+                    match open_worktrees
+                        .iter_mut()
+                        .find(|held| held.root.is_some() && held.root == open.root)
+                    {
+                        Some(held) => {
+                            if is_better_workspace(&open.workspace, &held.workspace, &active, cx) {
+                                *held = open;
+                            }
+                        }
+                        None => open_worktrees.push(open),
+                    }
+                }
                 None => groups.push((key, vec![open])),
             }
         }
@@ -1707,12 +1719,8 @@ impl WorktreePanel {
         let multi_workspace = self.multi_workspace.clone();
         let panel = cx.entity().downgrade();
         let Some(home) = worktrees_home(&from, cx) else {
-            from.update(cx, |workspace, cx| {
-                workspace.show_error(
-                    "Could not find the home directory to put the worktree in.".to_string(),
-                    cx,
-                )
-            });
+            let message = no_worktrees_home_message(&from, cx);
+            from.update(cx, |workspace, cx| workspace.show_error(message, cx));
             return;
         };
         let directory = worktrees_directory(&key, &home);
@@ -2306,9 +2314,7 @@ impl WorktreePanel {
             )));
         };
         let Some(home) = worktrees_home(&from, cx) else {
-            return Task::ready(Err(anyhow!(
-                "Could not find the home directory to put the worktree “{name}” in"
-            )));
+            return Task::ready(Err(anyhow!(no_worktrees_home_message(&from, cx))));
         };
         let is_remote = key.host().is_some();
         let (path, mut target) = new_worktree(&key, &home, &name);
@@ -5329,6 +5335,19 @@ fn worktrees_home(workspace: &Entity<Workspace>, cx: &App) -> Option<PathBuf> {
     }
 }
 
+/// Why [`worktrees_home`] came back empty. On a remote project it is nearly
+/// always that the connection is down, since the host's home directory is
+/// what the connection found when it was made.
+fn no_worktrees_home_message(workspace: &Entity<Workspace>, cx: &App) -> String {
+    match workspace.read(cx).project().read(cx).remote_client() {
+        Some(remote_client) => format!(
+            "Bench is not connected to {}, so it cannot make a worktree there. Reconnect and try again.",
+            remote_client.read(cx).connection_options().display_name()
+        ),
+        None => "Could not find the home directory to put the worktree in.".to_string(),
+    }
+}
+
 /// Opens `root` as a workspace of project group `key`, connecting to the
 /// group's host first when it is a remote one.
 fn find_or_create_workspace_in_group(
@@ -6296,6 +6315,32 @@ fn directory_name(path: &Path) -> Option<SharedString> {
 }
 
 /// The root directory of the worktree a workspace is showing.
+/// Which of two workspaces open at the same worktree its row stands for.
+///
+/// The window can hold more than one: reconnecting to a remote project opens
+/// a new workspace beside the one whose connection dropped. A row per
+/// workspace would list the checkout twice under one name, and the dead copy
+/// shows a stale branch and fails at anything that needs the host, so the
+/// row is the one that can still reach its files, and among those the one on
+/// screen.
+fn is_better_workspace(
+    candidate: &Entity<Workspace>,
+    held: &Entity<Workspace>,
+    active: &Entity<Workspace>,
+    cx: &App,
+) -> bool {
+    let rank = |workspace: &Entity<Workspace>| {
+        let is_connected = workspace
+            .read(cx)
+            .project()
+            .read(cx)
+            .remote_client()
+            .is_none_or(|client| client.read(cx).remote_connection().is_some());
+        (is_connected, workspace == active)
+    };
+    rank(candidate) > rank(held)
+}
+
 pub(crate) fn workspace_root(workspace: &Entity<Workspace>, cx: &App) -> Option<PathBuf> {
     workspace
         .read(cx)

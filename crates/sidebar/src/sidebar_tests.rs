@@ -15960,6 +15960,107 @@ async fn test_find_or_create_workspace_returns_the_created_remote_workspace(
     );
 }
 
+#[gpui::test]
+async fn test_reopening_a_dead_remote_workspace_replaces_it(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let local_project = init_test_project("/local", cx).await;
+    cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+    });
+    server_cx.update(|cx| {
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+    });
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(local_project, window, cx));
+
+    let server_fs = FakeFs::new(server_cx.executor());
+    server_fs
+        .insert_tree("/remote-project", serde_json::json!({ "src": {} }))
+        .await;
+    server_cx.update(remote_server::HeadlessProject::init);
+    let server_executor = server_cx.executor();
+    let new_headless = |session, cx: &mut TestAppContext| {
+        let server_fs = server_fs.clone();
+        let server_executor = server_executor.clone();
+        cx.new(|cx| {
+            remote_server::HeadlessProject::new(
+                remote_server::HeadlessAppState {
+                    session,
+                    fs: server_fs,
+                    http_client: Arc::new(http_client::BlockedHttpClient),
+                    node_runtime: node_runtime::NodeRuntime::unavailable(),
+                    languages: Arc::new(language::LanguageRegistry::new(server_executor)),
+                    extension_host_proxy: Arc::new(extension::ExtensionHostProxy::new()),
+                    startup_time: std::time::Instant::now(),
+                },
+                false,
+                cx,
+            )
+        })
+    };
+    let paths = PathList::new(&[PathBuf::from("/remote-project")]);
+    let open = |remote_client: Entity<remote::RemoteClient>,
+                opts: remote::RemoteConnectionOptions,
+                cx: &mut VisualTestContext| {
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            let key = ProjectGroupKey::new(Some(opts.clone()), paths.clone());
+            multi_workspace.find_or_create_workspace(
+                paths.clone(),
+                Some(opts),
+                Some(key),
+                move |_, _, _| Task::ready(Ok(Some(remote_client))),
+                None,
+                workspace::OpenMode::Activate,
+                None,
+                window,
+                cx,
+            )
+        })
+    };
+
+    let (opts, server_session, _) = remote::RemoteClient::fake_server(cx, server_cx);
+    let _headless = new_headless(server_session, server_cx);
+    let remote_client = remote::RemoteClient::connect_mock(opts.clone(), cx).await;
+    let dead = open(remote_client.clone(), opts.clone(), cx)
+        .await
+        .expect("opening the remote project should succeed");
+    cx.run_until_parked();
+
+    remote_client.update(cx, |remote_client, cx| {
+        remote_client.force_server_not_running(cx);
+    });
+    cx.run_until_parked();
+
+    let (server_session, connect_guard) =
+        remote::RemoteClient::fake_server_with_opts(&opts, cx, server_cx);
+    let _headless_2 = new_headless(server_session, server_cx);
+    drop(connect_guard);
+    let remote_client = remote::RemoteClient::connect_mock(opts.clone(), cx).await;
+    let live = open(remote_client, opts, cx)
+        .await
+        .expect("reopening the remote project should succeed");
+    cx.run_until_parked();
+
+    assert_ne!(
+        live, dead,
+        "a workspace whose connection is gone should not be reused"
+    );
+    multi_workspace.read_with(cx, |multi_workspace, cx| {
+        let at_path: Vec<_> = multi_workspace
+            .workspaces()
+            .filter(|workspace| PathList::new(&workspace.read(cx).root_paths(cx)) == paths)
+            .cloned()
+            .collect();
+        assert_eq!(
+            at_path,
+            vec![live.clone()],
+            "the dead workspace should have been replaced, not kept beside the new one"
+        );
+    });
+}
+
 fn set_sidebar_test_panel_alpha(alpha: f32, cx: &mut VisualTestContext) {
     cx.update(|window, cx| {
         let mut theme = cx.theme().as_ref().clone();

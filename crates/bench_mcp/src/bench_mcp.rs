@@ -236,6 +236,11 @@ fn workspace_for_directory(
             {
                 continue;
             }
+            // A remote workspace whose connection is gone can sit beside the
+            // one reconnected in its place, at the same folder.
+            if workspace.read(cx).project().read(cx).is_disconnected(cx) {
+                continue;
+            }
             for root in workspace_roots(workspace, cx) {
                 let depth = root.components().count();
                 if directory.starts_with(&root)

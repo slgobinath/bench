@@ -8,7 +8,7 @@ use gpui::{
 };
 pub use project::ProjectGroupKey;
 use project::{DisableAiSettings, Project};
-use remote::RemoteConnectionOptions;
+use remote::{RemoteConnectionOptions, same_remote_connection_identity};
 use settings::Settings;
 pub use settings::SidebarSide;
 use std::cell::Cell;
@@ -1117,7 +1117,16 @@ impl MultiWorkspace {
         })
     }
 
-    /// Finds an existing workspace whose root paths and host exactly match.
+    /// Finds an existing workspace whose root paths match, on the same host.
+    ///
+    /// Hosts are compared by connection identity, as project groups are: the
+    /// same host reached with different ssh arguments, port forwards or
+    /// nickname is still the same place, and treating it as another one opens
+    /// a second workspace for a path the window already has open.
+    ///
+    /// A workspace whose connection is gone for good is passed over, so that
+    /// asking for its path connects afresh instead of showing a workspace
+    /// that cannot do anything; see [`Self::drop_replaced_workspaces`].
     pub fn workspace_for_paths(
         &self,
         path_list: &PathList,
@@ -1127,14 +1136,57 @@ impl MultiWorkspace {
         for workspace in self.workspaces() {
             let root_paths = PathList::new(&workspace.read(cx).root_paths(cx));
             let key = workspace.read(cx).project_group_key(cx);
-            let host_matches = key.host().as_ref() == host;
+            let host_matches = same_remote_connection_identity(key.host().as_ref(), host);
             let paths_match = root_paths == *path_list;
-            if host_matches && paths_match {
+            let is_disconnected = workspace.read(cx).project().read(cx).is_disconnected(cx);
+            if host_matches && paths_match && !is_disconnected {
                 return Some(workspace.clone());
             }
         }
 
         None
+    }
+
+    /// Lets go of the workspaces a fresh connection to a remote project has
+    /// replaced: the ones open at the same paths on the same host whose own
+    /// connection is gone for good.
+    ///
+    /// Reconnecting a remote project opens a new workspace rather than
+    /// reviving the old one, and without this the window keeps both — a dead
+    /// copy of the project that still lists its stale files and branch, and
+    /// fails at anything that needs the host.
+    pub fn drop_replaced_workspaces(
+        &mut self,
+        replacement: &Entity<Workspace>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = replacement.read(cx).project_group_key(cx).host() else {
+            return;
+        };
+        let paths = PathList::new(&replacement.read(cx).root_paths(cx));
+        let displayed = self.workspace().clone();
+        let replaced: Vec<Entity<Workspace>> = self
+            .workspaces()
+            .filter(|workspace| *workspace != replacement && **workspace != displayed)
+            .filter(|workspace| {
+                let workspace = workspace.read(cx);
+                workspace.project().read(cx).is_disconnected(cx)
+                    && PathList::new(&workspace.root_paths(cx)) == paths
+                    && same_remote_connection_identity(
+                        workspace.project_group_key(cx).host().as_ref(),
+                        Some(&host),
+                    )
+            })
+            .cloned()
+            .collect();
+        if replaced.is_empty() {
+            return;
+        }
+        for workspace in &replaced {
+            self.detach_workspace(workspace, cx);
+        }
+        self.serialize(cx);
+        cx.notify();
     }
 
     /// Finds an existing workspace whose paths match, or creates a new one.
@@ -1480,7 +1532,15 @@ impl MultiWorkspace {
             workspace._serialize_workspace_task.take();
         });
 
-        if let Some(workspace_id) = workspace.read(cx).database_id() {
+        // A remote workspace's database row is found by host and paths, so a
+        // workspace reconnected in its place has the same one; unbinding it
+        // would drop the live workspace from the session.
+        let database_id = workspace.read(cx).database_id().filter(|workspace_id| {
+            !self
+                .workspaces()
+                .any(|held| held.read(cx).database_id() == Some(*workspace_id))
+        });
+        if let Some(workspace_id) = database_id {
             let db = crate::persistence::WorkspaceDb::global(cx);
             self.pending_removal_tasks.retain(|task| !task.is_ready());
             self.pending_removal_tasks
