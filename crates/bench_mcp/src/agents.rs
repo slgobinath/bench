@@ -148,6 +148,44 @@ fn state_name(state: AgentState) -> &'static str {
     }
 }
 
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct AgentListing {
+    /// Pass it to `send_to_agent`, `wait_for_agent`, `read_agent` or
+    /// `interrupt_agent`.
+    id: String,
+    /// `idle`, `working` or `needs_input`.
+    state: &'static str,
+    /// Whether this is the agent calling the tool, whose id other agents
+    /// need to reach it.
+    is_you: bool,
+}
+
+/// The Claude agents running in Bench's terminals on this machine inside
+/// `root`, which the agent tools can address.
+pub(crate) fn agents_in(root: &Path, context: &ToolContext, cx: &App) -> Vec<AgentListing> {
+    let Some(tracker) = AgentTracker::try_global(cx) else {
+        return Vec::new();
+    };
+    let caller = caller_terminal(context, cx).map(|terminal| terminal.entity_id());
+    let tracker = tracker.read(cx);
+    tracker
+        .agents()
+        .into_iter()
+        .filter(|agent| agent.directory.is_some_and(|directory| directory.starts_with(root)))
+        .filter_map(|agent| {
+            let terminal = agent.terminal?;
+            let is_local = tracker
+                .terminal(terminal)
+                .is_some_and(|terminal| !terminal.read(cx).is_remote_terminal());
+            is_local.then(|| AgentListing {
+                id: agent_id(terminal),
+                state: state_name(agent.state),
+                is_you: caller == Some(terminal),
+            })
+        })
+        .collect()
+}
+
 fn state_of(terminal: EntityId, cx: &App) -> Option<AgentState> {
     AgentTracker::try_global(cx)?.read(cx).state_for(terminal)
 }
@@ -546,7 +584,8 @@ pub(crate) struct SendToAgent;
 /// of a turn, Claude queues the message and takes it after the turn.
 #[derive(Deserialize, JsonSchema)]
 pub(crate) struct SendToAgentInput {
-    /// The agent's id, such as `terminal-42`.
+    /// The agent's id, such as `terminal-42`, from `start_agent` or from a
+    /// worktree's `agents` in `list_projects`.
     agent: String,
     message: String,
 }

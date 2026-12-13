@@ -10,6 +10,7 @@
 
 mod agents;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -295,7 +296,8 @@ struct ListProjects;
 /// Lists the projects open in Bench and every git worktree of each, with the
 /// branch it has checked out, its title, and the agents and other processes
 /// running in its terminals. The worktree the caller is working in is marked
-/// `is_current`.
+/// `is_current`, and the caller itself among its agents `is_you`. An agent's
+/// `id` is what `send_to_agent` and the other agent tools take.
 #[derive(Deserialize, JsonSchema)]
 struct ListProjectsInput {}
 
@@ -336,6 +338,9 @@ struct WorktreeOutput {
     /// Commands running in its terminals that are not agents, such as dev
     /// servers.
     processes: Vec<String>,
+    /// The Claude agents running in its terminals on this machine, by the id
+    /// the agent tools take.
+    agents: Vec<agents::AgentListing>,
 }
 
 impl McpServerTool for ListProjects {
@@ -354,7 +359,7 @@ impl McpServerTool for ListProjects {
         context: ToolContext,
         cx: &mut AsyncApp,
     ) -> Result<ToolResponse<Self::Output>> {
-        let listings: Vec<ProjectListing> = cx.update(|cx| {
+        let (listings, mut agents_by_root) = cx.update(|cx| {
             let mut listings: Vec<ProjectListing> = Vec::new();
             for (_, _, projects) in window_projects(cx) {
                 for project in projects {
@@ -366,7 +371,16 @@ impl McpServerTool for ListProjects {
                     }
                 }
             }
-            listings
+            let agents_by_root: HashMap<PathBuf, Vec<agents::AgentListing>> = listings
+                .iter()
+                .flat_map(|project| &project.worktrees)
+                .filter_map(|worktree| worktree.root.clone())
+                .map(|root| {
+                    let agents = agents::agents_in(&root, &context, cx);
+                    (root, agents)
+                })
+                .collect();
+            (listings, agents_by_root)
         });
 
         let current = context.client_directory.as_deref().and_then(|directory| {
@@ -389,6 +403,11 @@ impl McpServerTool for ListProjects {
                     .into_iter()
                     .map(|worktree| WorktreeOutput {
                         is_current: current.is_some() && worktree.root == current,
+                        agents: worktree
+                            .root
+                            .as_ref()
+                            .and_then(|root| agents_by_root.remove(root))
+                            .unwrap_or_default(),
                         name: worktree.name.to_string(),
                         path: worktree.root,
                         branch: worktree.branch.map(|branch| branch.to_string()),
