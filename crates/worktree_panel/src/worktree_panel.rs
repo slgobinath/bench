@@ -2244,6 +2244,17 @@ impl WorktreePanel {
         }))
     }
 
+    /// The workspace showing the worktree at `root` on `host`, once it has
+    /// one.
+    pub fn open_workspace_at(
+        &self,
+        root: &Path,
+        host: Option<&str>,
+        cx: &App,
+    ) -> Option<Entity<Workspace>> {
+        self.worktree_at(root, host, cx)?.workspace
+    }
+
     /// The worktree at `root` on `host`, or on this machine for `None`.
     fn worktree_at(&self, root: &Path, host: Option<&str>, cx: &App) -> Option<WorktreeRow> {
         self.tree(cx)

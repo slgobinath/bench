@@ -370,7 +370,9 @@ impl McpServer {
                             },
                             Err(err) => CallToolResponse {
                                 content: vec![ToolResponseContent::Text {
-                                    text: err.to_string(),
+                                    // With its causes: the outermost context alone
+                                    // rarely says why the call failed.
+                                    text: format!("{err:#}"),
                                 }],
                                 is_error: Some(true),
                                 meta: None,

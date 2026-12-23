@@ -35,7 +35,11 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true
+# Resolves a worktree's tasks for `run_task`.
+task.workspace = true
 terminal.workspace = true
+# Runs tasks in the worktree's terminal panel, as the task picker does.
+terminal_view.workspace = true
 util.workspace = true
 workspace.workspace = true
 worktree_panel.workspace = true

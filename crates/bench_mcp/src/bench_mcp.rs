@@ -9,6 +9,7 @@
 //! called it.
 
 mod agents;
+mod tasks;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -107,6 +108,9 @@ pub fn init(cx: &mut App) {
         server.add_tool(agents::WaitForAgent);
         server.add_tool(agents::ReadAgent);
         server.add_tool(agents::InterruptAgent);
+        server.add_tool(tasks::ListTasks);
+        server.add_tool(tasks::RunTask);
+        server.add_tool(tasks::WaitForTask);
         cx.update(|cx| cx.set_global(BenchMcpServer(server)));
         anyhow::Ok(())
     })
@@ -340,6 +344,26 @@ fn find_worktree(
     Ok(candidates.swap_remove(index))
 }
 
+/// The window and workspace of the worktree at `root` on the host
+/// [`find_worktree`] picks, opening the worktree in Bench when it isn't open,
+/// and that host.
+async fn open_worktree(
+    root: &Path,
+    host: Option<&str>,
+    context: &ToolContext,
+    cx: &mut AsyncApp,
+) -> Result<(WindowHandle<MultiWorkspace>, Entity<Workspace>, Option<String>)> {
+    let (window, panel, host) = cx.update(|cx| find_worktree(root, host, context, cx))?;
+    let workspace = cx
+        .update_window(window.into(), |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.worktree_workspace(root, host.as_deref(), window, cx)
+            })
+        })??
+        .await?;
+    Ok((window, workspace, host))
+}
+
 /// Which of the hosts a worktree at `root` is on is meant: the one `wanted`
 /// names, or else the caller's `own`, or else the only one.
 fn choose_host(
@@ -381,8 +405,25 @@ struct ListProjects;
 /// `is_you`. An agent's `id` is what `send_to_agent` and the other agent
 /// tools take. Pass a worktree's `host` along with its `path` to the tools
 /// that take a worktree.
+///
+/// A project open on several machines, such as a repository cloned both here
+/// and on an SSH host, is listed once per machine, each with its own `host`
+/// and `root`. Pass both to tell them apart.
+///
+/// The filters narrow the answer, which lists everything open in Bench
+/// otherwise: pass `path` to check one worktree, such as one just created.
 #[derive(Deserialize, JsonSchema)]
-struct ListProjectsInput {}
+struct ListProjectsInput {
+    /// Only the project with this `name` or `root`.
+    #[serde(default)]
+    project: Option<String>,
+    /// Only projects on this SSH host, or `local` for this machine.
+    #[serde(default)]
+    host: Option<String>,
+    /// Only the worktree at this path, in the project it belongs to.
+    #[serde(default)]
+    path: Option<String>,
+}
 
 #[derive(Serialize, JsonSchema)]
 struct ListProjectsOutput {
@@ -442,22 +483,39 @@ impl McpServerTool for ListProjects {
 
     async fn run(
         &self,
-        _input: Self::Input,
+        input: Self::Input,
         context: ToolContext,
         cx: &mut AsyncApp,
     ) -> Result<ToolResponse<Self::Output>> {
+        let wanted_host = host_input(input.host.as_deref());
+        let wanted_path = input.path.as_deref().map(Path::new);
         let (listings, mut agents_by_root) = cx.update(|cx| {
             let mut listings: Vec<ProjectListing> = Vec::new();
             for (_, _, projects) in window_projects(cx) {
-                for project in projects {
+                for mut project in projects {
                     let already_listed = listings.iter().any(|listed| {
                         listed.root.is_some()
                             && listed.root == project.root
                             && listed.host == project.host
                     });
-                    if !already_listed {
-                        listings.push(project);
+                    if already_listed
+                        || wanted_host.is_some_and(|host| project.host.as_deref() != host)
+                        || input.project.as_deref().is_some_and(|wanted| {
+                            project.name.as_ref() != wanted
+                                && project.root.as_deref() != Some(Path::new(wanted))
+                        })
+                    {
+                        continue;
                     }
+                    if let Some(path) = wanted_path {
+                        project
+                            .worktrees
+                            .retain(|worktree| worktree.root.as_deref() == Some(path));
+                        if project.worktrees.is_empty() {
+                            continue;
+                        }
+                    }
+                    listings.push(project);
                 }
             }
             let agents_by_root: HashMap<(Option<SharedString>, PathBuf), Vec<agents::AgentListing>> =
@@ -879,9 +937,16 @@ struct CreateWorktree;
 /// For a Linear issue, pass `issue` (such as `RB-233`) and leave out `name`:
 /// the branch is named the way Bench's own "new worktree" dialog names it,
 /// after the branch name Linear suggests for the issue. The worktree is
-/// linked to the issue and titled after it, the issue is moved to started,
-/// and an agent started in it is handed the issue. Do not ask the user for a
-/// branch name in that case.
+/// linked to the issue and titled after it, and the issue is moved to
+/// started. Do not ask the user for a branch name in that case.
+///
+/// With `start_agent`, the agent is given `message`, or else the issue, and
+/// the result says what it was sent and whether it has taken it, like
+/// `start_agent`'s. Do not send it the task again.
+///
+/// A project open on several machines is listed once per machine by
+/// `list_projects`, each with its `host`: pass that `host` along with
+/// `project` to choose.
 #[derive(Deserialize, JsonSchema)]
 struct CreateWorktreeInput {
     /// The Linear issue the worktree is for, by its identifier, such as
@@ -911,6 +976,15 @@ struct CreateWorktreeInput {
     /// Start a Claude agent in a terminal in the new worktree.
     #[serde(default)]
     start_agent: bool,
+    /// With `start_agent`, the agent's task. Defaults to working on the
+    /// Linear issue. A message longer than one line is written to a file
+    /// under `.bench/` in the worktree and the agent is told to read it.
+    #[serde(default)]
+    message: Option<String>,
+    /// With `start_agent`, have Bench tell you each time the agent finishes a
+    /// turn, as `start_agent` does. Defaults to true.
+    #[serde(default)]
+    report_back: Option<bool>,
     /// When a branch of the worktree's name already exists, check it out
     /// instead of failing. An existing branch is never replaced.
     #[serde(default)]
@@ -924,6 +998,8 @@ struct CreateWorktreeOutput {
     host: Option<String>,
     /// The project it was created in.
     project: String,
+    /// The agent started in it, with `start_agent`.
+    agent: Option<agents::StartAgentOutput>,
 }
 
 impl McpServerTool for CreateWorktree {
@@ -963,6 +1039,9 @@ impl McpServerTool for CreateWorktree {
             None => None,
         };
         let (window, panel, root, host, project_name) = cx.update(|cx| {
+            if input.start_agent {
+                agents::ensure_room_for_an_agent(cx)?;
+            }
             find_project(
                 input.project.as_deref(),
                 input.host.as_deref(),
@@ -971,6 +1050,14 @@ impl McpServerTool for CreateWorktree {
                 cx,
             )
         })?;
+        let message = input.message.clone().or_else(|| {
+            issue.as_ref().map(|issue| {
+                format!(
+                    "Work on the Linear issue {} “{}”: {}",
+                    issue.identifier, issue.title, issue.url
+                )
+            })
+        });
         // Not `WindowHandle::update`: that leases the window's `MultiWorkspace`,
         // and the panel reads it to find the project, which panics.
         let created = cx.update_window(window.into(), |_, window, cx| {
@@ -981,7 +1068,9 @@ impl McpServerTool for CreateWorktree {
                     input.name.map(Into::into),
                     input.description.map(Into::into),
                     issue,
-                    input.start_agent,
+                    // Started below rather than by the panel, which pastes the
+                    // issue for the person to send: here nobody would.
+                    false,
                     input.use_existing_branch,
                     window,
                     cx,
@@ -989,11 +1078,68 @@ impl McpServerTool for CreateWorktree {
             })
         })?;
         let path = created.await?;
+        let agent = if input.start_agent {
+            let workspace = opened_workspace(&panel, &path, host.as_deref(), cx)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Created the worktree at {}, but no agent was started in it",
+                        path.display()
+                    )
+                })?;
+            let agent = agents::launch(
+                window,
+                workspace,
+                path.clone(),
+                host.clone(),
+                message,
+                input.report_back.unwrap_or(true),
+                &context,
+                cx,
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "Created the worktree at {}, but starting an agent in it failed",
+                    path.display()
+                )
+            })?;
+            Some(agent)
+        } else {
+            None
+        };
         respond(CreateWorktreeOutput {
             path,
             host,
             project: project_name,
+            agent,
         })
+    }
+}
+
+/// The workspace Bench opens for a worktree it has just created, once the
+/// panel shows it.
+async fn opened_workspace(
+    panel: &Entity<WorktreePanel>,
+    root: &Path,
+    host: Option<&str>,
+    cx: &mut AsyncApp,
+) -> Result<Entity<Workspace>> {
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    const POLL: Duration = Duration::from_millis(250);
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(workspace) =
+            panel.read_with(cx, |panel, cx| panel.open_workspace_at(root, host, cx))
+        {
+            return Ok(workspace);
+        }
+        anyhow::ensure!(
+            started.elapsed() < TIMEOUT,
+            "Bench didn't open the worktree within {} seconds",
+            TIMEOUT.as_secs()
+        );
+        cx.background_executor().timer(POLL).await;
     }
 }
 
@@ -1097,7 +1243,8 @@ fn find_project(
                     })
                     .collect();
                 anyhow::bail!(
-                    "A project named or rooted at “{project}” is open on {}; pass `host`",
+                    "A project named or rooted at “{project}” is open on {}; pass `host` as one \
+                     of those, as `list_projects` gives it",
                     hosts.join(", ")
                 )
             }
