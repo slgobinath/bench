@@ -867,7 +867,7 @@ impl BenchGitPanel {
                 if !tracked.is_empty() {
                     let paths = tracked.into_iter().map(|change| change.path).collect();
                     repository
-                        .update(cx, |repository, cx| repository.checkout_files("HEAD", paths, cx))
+                        .update(cx, |repository, cx| repository.checkout_files(Some("HEAD"), paths, cx))
                         .await?;
                 }
                 for change in created {

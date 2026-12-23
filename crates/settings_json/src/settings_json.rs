@@ -490,7 +490,10 @@ pub fn replace_top_level_array_value_in_json_text(
                     if rest[..ws_len].contains('\n') {
                         let trimmed = text[..remove_range.start].trim_end_matches([' ', '\t']);
                         if let Some(before_newline) = trimmed.strip_suffix('\n') {
-                            remove_range.start = before_newline.trim_suffix('\r').len();
+                            remove_range.start = before_newline
+                                .strip_suffix('\r')
+                                .unwrap_or(before_newline)
+                                .len();
                             remove_range.end += rest
                                 .bytes()
                                 .take_while(|&b| b == b' ' || b == b'\t')

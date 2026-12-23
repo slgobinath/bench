@@ -1,6 +1,6 @@
 use std::ffi::{CStr, CString, c_int};
 use std::marker::PhantomData;
-use std::mem::DropGuard;
+use std::ops::{Deref, DerefMut};
 use std::{ptr, slice, str};
 
 use anyhow::{Context as _, Result, bail};
@@ -8,6 +8,31 @@ use libsqlite3_sys::*;
 
 use crate::bindable::{Bind, Column};
 use crate::connection::Connection;
+
+/// Resets the statement when dropped, so that a step that fails or a
+/// callback that panics leaves it ready to run again. `std::mem::DropGuard`
+/// once Bench's toolchain has it.
+struct ResetOnDrop<'s, 'a>(&'s mut Statement<'a>);
+
+impl Drop for ResetOnDrop<'_, '_> {
+    fn drop(&mut self) {
+        self.0.reset();
+    }
+}
+
+impl<'a> Deref for ResetOnDrop<'_, 'a> {
+    type Target = Statement<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl DerefMut for ResetOnDrop<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
 
 pub struct Statement<'a> {
     /// vector of pointers to the raw SQLite statement objects.
@@ -291,7 +316,7 @@ impl<'a> Statement<'a> {
     }
 
     pub fn exec(&mut self) -> Result<()> {
-        let mut this = DropGuard::new(self, |this| this.reset());
+        let mut this = ResetOnDrop(self);
         while this.step()? == StepResult::Row {}
         Ok(())
     }
@@ -300,7 +325,7 @@ impl<'a> Statement<'a> {
         &mut self,
         mut callback: impl FnMut(&mut Statement) -> Result<R>,
     ) -> Result<Vec<R>> {
-        let mut this = DropGuard::new(self, |this| this.reset());
+        let mut this = ResetOnDrop(self);
         let mut mapped_rows = Vec::new();
         while this.step()? == StepResult::Row {
             mapped_rows.push(callback(&mut this)?);
@@ -313,7 +338,7 @@ impl<'a> Statement<'a> {
     }
 
     pub fn single<R>(&mut self, callback: impl FnOnce(&mut Statement) -> Result<R>) -> Result<R> {
-        let mut this = DropGuard::new(self, |this| this.reset());
+        let mut this = ResetOnDrop(self);
         anyhow::ensure!(
             this.step()? == StepResult::Row,
             "single called with query that returns no rows."
@@ -336,7 +361,7 @@ impl<'a> Statement<'a> {
         &mut self,
         callback: impl FnOnce(&mut Statement) -> Result<R>,
     ) -> Result<Option<R>> {
-        let mut this = DropGuard::new(self, |this| this.reset());
+        let mut this = ResetOnDrop(self);
         if this.step().context("Failed on step call")? != StepResult::Row {
             return Ok(None);
         }
