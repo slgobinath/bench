@@ -62,14 +62,21 @@ pub fn enable(options: &SshConnectionOptions) -> Result<()> {
         .with_context(|| format!("writing {}", path.display()))
 }
 
-/// Forwards Bench's MCP socket to the host and registers the host's
-/// `remote_server` as an MCP server with the Claude Code there.
-pub async fn install(
+/// How Claude Code on a host starts Bench's MCP server there: Bench's server
+/// binary, and its arguments.
+pub struct HostMcpServer {
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+/// Forwards Bench's MCP socket to the host, now and whenever it reconnects,
+/// and says how Claude Code there starts Bench's MCP server.
+pub async fn forward(
     client: &Entity<RemoteClient>,
     ssh_options: &SshConnectionOptions,
     name: &str,
     cx: &mut AsyncApp,
-) -> Result<()> {
+) -> Result<HostMcpServer> {
     let server_path = client
         .read_with(cx, |client, _| client.remote_server_path())
         .context("could not tell where Bench's server is on the host")?;
@@ -85,8 +92,27 @@ pub async fn install(
             )
         })
         .await?;
+    Ok(HostMcpServer {
+        command: server_path,
+        args: vec![
+            "--mcp-bridge".to_owned(),
+            remote_socket,
+            "--mcp-host".to_owned(),
+            name.to_owned(),
+        ],
+    })
+}
 
-    let arguments = vec![
+/// Forwards Bench's MCP socket to the host and registers the host's
+/// `remote_server` as an MCP server with the Claude Code there.
+pub async fn install(
+    client: &Entity<RemoteClient>,
+    ssh_options: &SshConnectionOptions,
+    name: &str,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let server = forward(client, ssh_options, name, cx).await?;
+    let mut arguments = vec![
         "-lc".to_owned(),
         // `claude` is rarely on the PATH of a non-interactive shell: its own
         // installer puts it in `~/.local/bin`.
@@ -95,12 +121,9 @@ claude mcp remove --scope user bench >/dev/null 2>&1
 exec claude mcp add --scope user bench -- "$@""#
             .to_owned(),
         "sh".to_owned(),
-        server_path.clone(),
-        "--mcp-bridge".to_owned(),
-        remote_socket.clone(),
-        "--mcp-host".to_owned(),
-        name.to_owned(),
+        server.command.clone(),
     ];
+    arguments.extend(server.args.iter().cloned());
     let template = client.read_with(cx, |client, _| {
         client.build_command(
             Some("sh".to_owned()),
@@ -123,8 +146,10 @@ exec claude mcp add --scope user bench -- "$@""#
     anyhow::ensure!(
         output.status.success(),
         "{}. To add it yourself, run on the host: claude mcp add --scope user bench -- \
-         {server_path} --mcp-bridge {remote_socket} --mcp-host '{name}'",
-        String::from_utf8_lossy(&output.stderr).trim()
+         {} {}",
+        String::from_utf8_lossy(&output.stderr).trim(),
+        server.command,
+        server.args.join(" ")
     );
     Ok(())
 }

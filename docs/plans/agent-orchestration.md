@@ -167,8 +167,18 @@ The existing individual actions stay, for anyone who wants only one piece. The s
   - the agent limit
 - **Phase 1 gaps:**
   - Lineage is kept in memory, so it is lost when Bench restarts (the plan said the KVP).
-  - The tools refuse agents on SSH hosts until phase 3.
   - A Claude found at the trust dialog is left there for the person to answer.
+- **Phase 2 is built:** `list_projects`, `board`, `create_worktree`, `start_agent`, `focus_worktree` and `delete_worktree` give and take `host`, the SSH host's connection name, null for this Mac. As an input, `local` names this Mac. Without `host`, a path means the worktree on the caller's own machine, or the only worktree at that path. Projects on two hosts at the same path are listed apart. The worktree panel's lookups (`worktree_workspace`, `show_worktree`, `delete_worktree_at`, `create_worktree_in_project`) take the host.
+- **Phase 3 is built**, differently from the design above: the host serves bytes and the Mac parses them, so the transcript parser didn't have to move.
+  - The parts of setup, hooks and transcript lookup that need no window moved to a new crate, `claude_files`, which `remote_server` also uses.
+  - New requests `ReadAgentEvents`, `ReadAgentTranscript`, `SetUpClaude` and `ClaudeSetUpStatus` (`proto/task.proto`), handled in `remote_server/src/headless_project.rs`. The host's hooks append to `~/.bench/agent-events.json`, and its setup record is `~/.bench/claude-setup.json`.
+  - `AgentTracker` finds each remote terminal's host through its project, reads every host with agents once a second, and keeps that host's hook reports apart from this Mac's. Remote agents now get state, question, model, activity and replies.
+  - `bench: set up Claude` asks before also setting up every connected SSH host: it forwards the MCP socket, and the host's server trusts that host's projects, registers Bench's MCP server and installs the hooks.
+  - The agent tools work on host agents. `.bench/` files on a host are written by `sh` over the project's connection.
+- **Phases 2 and 3 gaps:**
+  - Not yet tried against a real host. Unit tests cover the host's transcript reads, chunked transcript parsing and host choice.
+  - Remote agents in sessions no tab is attached to aren't tracked, as before.
+  - A host whose Bench server predates these requests reports no agent state, and `start_agent` there says to reconnect.
 
 ## Phases
 

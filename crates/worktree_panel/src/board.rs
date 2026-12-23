@@ -1291,14 +1291,12 @@ impl WorktreePanel {
     pub fn show_worktree(
         &mut self,
         root: &Path,
+        host: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         let worktree = self
-            .tree(cx)
-            .into_iter()
-            .flat_map(|row| row.worktrees)
-            .find(|worktree| worktree.root.as_deref() == Some(root))
+            .worktree_at(root, host, cx)
             .with_context(|| format!("{} is not a worktree Bench lists", root.display()))?;
         match worktree.workspace {
             Some(workspace) => self.activate(workspace, window, cx),

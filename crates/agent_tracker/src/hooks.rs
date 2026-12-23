@@ -40,28 +40,31 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
 
 use gpui::SharedString;
 
 use crate::AgentState;
 
+pub use claude_files::Appended;
+pub(crate) use claude_files::{read_settings, shell_quote, write_settings};
+
 /// Where the hooks append, and where [`read_appended`] reads from.
 pub fn events_path() -> PathBuf {
-    paths::data_dir().join("agent-events.json")
+    claude_files::Paths::for_this_machine().events
 }
 
 /// Claude Code's own settings file, the one `~/.claude/settings.json` that
 /// applies to every project.
 pub fn claude_settings_path() -> PathBuf {
-    paths::home_dir().join(".claude").join("settings.json")
+    claude_files::Paths::for_this_machine().claude_settings
 }
 
-/// The hook events Bench asks for, and what each one means about the agent.
+/// What each hook event Bench asks for means about the agent; see
+/// [`claude_files::HOOK_EVENTS`].
 ///
-/// `PreToolUse` and `PostToolUse` are here as a heartbeat rather than for
+/// `PreToolUse` and `PostToolUse` are there as a heartbeat rather than for
 /// their own sake: a long turn is otherwise silent between the prompt and the
 /// stop, and the heartbeat is what holds the stay-awake assertion through it.
 const EVENTS: &[(&str, AgentState)] = &[
@@ -73,58 +76,14 @@ const EVENTS: &[(&str, AgentState)] = &[
     ("Stop", AgentState::Idle),
 ];
 
-/// What a read of the events file found. Reading happens off the main thread —
-/// see [`read_appended`] — and the result is handed to [`HookReports::ingest`].
-pub enum Appended {
-    /// Nothing new since the last sweep, which is almost every sweep.
-    Nothing,
-    Events { text: String, offset: u64 },
-    /// The file was truncated, by us or by hand; the bookmark goes back to the
-    /// start.
-    Restarted,
-}
-
 /// Reads whatever the hooks have appended past `offset`, truncating the file
 /// first if it has outgrown `max_bytes`.
 ///
 /// A free function, and the only part of this module that touches the disk, so
 /// that a caller can keep it on a background thread: this runs on every sweep
 /// and the main thread has frames to draw.
-///
-/// Truncation races an agent appending at the same moment, which costs one
-/// status update — the next event puts it right, and the alternative is a file
-/// that grows for the life of the machine.
 pub fn read_appended(offset: u64, max_bytes: u64) -> Appended {
-    let path = events_path();
-    let Ok(metadata) = std::fs::metadata(&path) else {
-        // No file at all is the ordinary case: nobody has installed the hooks,
-        // and the heuristic is carrying the feature on its own.
-        return Appended::Nothing;
-    };
-
-    if metadata.len() > max_bytes {
-        match std::fs::File::create(&path) {
-            Ok(_) => return Appended::Restarted,
-            Err(error) => log::warn!("truncating {}: {error:#}", path.display()),
-        }
-    }
-    if metadata.len() < offset {
-        return Appended::Restarted;
-    }
-    if metadata.len() == offset {
-        return Appended::Nothing;
-    }
-
-    match read_from(&path, offset) {
-        Ok(text) => Appended::Events {
-            text,
-            offset: metadata.len(),
-        },
-        Err(error) => {
-            log::warn!("reading {}: {error:#}", path.display());
-            Appended::Nothing
-        }
-    }
+    claude_files::read_appended(&events_path(), offset, max_bytes)
 }
 
 /// Reports read out of the events file, by session.
@@ -232,16 +191,6 @@ impl HookReports {
     }
 }
 
-fn read_from(path: &Path, offset: u64) -> Result<String> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-
-    let mut file = std::fs::File::open(path)?;
-    file.seek(SeekFrom::Start(offset))?;
-    let mut appended = String::new();
-    file.read_to_string(&mut appended)?;
-    Ok(appended)
-}
-
 fn state_of(event: &str) -> Option<AgentState> {
     EVENTS
         .iter()
@@ -264,127 +213,20 @@ struct HookEvent {
 
 /// Whether Bench's hooks are already in Claude Code's settings.
 pub fn installed() -> bool {
-    let Ok(settings) = std::fs::read_to_string(claude_settings_path()) else {
-        return false;
-    };
-    settings.contains(&marker())
+    claude_files::hooks_installed(&claude_settings_path(), &events_path())
 }
 
 /// Adds Bench's hooks to `~/.claude/settings.json`, leaving everything else in
-/// it alone.
-///
-/// The file is the user's, not ours: it is read, merged into, and written back
-/// whole, and a hook Bench did not write is never touched. Bench's own entries
-/// are recognised by the path they append to, so installing twice replaces
-/// rather than duplicates.
+/// it alone; see [`claude_files::install_hooks`].
 pub fn install() -> Result<PathBuf> {
     let path = claude_settings_path();
-    install_at(&path)?;
+    claude_files::install_hooks(&path, &events_path())?;
     Ok(path)
-}
-
-fn install_at(path: &Path) -> Result<()> {
-    let mut settings = read_settings(path)?;
-
-    let events = settings
-        .entry("hooks")
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .context("the `hooks` key in Claude Code's settings is not an object")?;
-
-    for (event, _) in EVENTS {
-        let matchers = events
-            .entry(*event)
-            .or_insert_with(|| Value::Array(Vec::new()))
-            .as_array_mut()
-            .with_context(|| format!("the `hooks.{event}` key is not an array"))?;
-
-        matchers.retain(|matcher| !is_ours(matcher));
-        matchers.push(json!({
-            "hooks": [{
-                "type": "command",
-                "command": command(),
-            }]
-        }));
-    }
-
-    write_settings(path, &settings)
 }
 
 /// Takes Bench's hooks back out, leaving every other hook where it was.
 pub fn uninstall() -> Result<()> {
-    uninstall_at(&claude_settings_path())
-}
-
-fn uninstall_at(path: &Path) -> Result<()> {
-    let mut settings = read_settings(path)?;
-
-    if let Some(events) = settings.get_mut("hooks").and_then(Value::as_object_mut) {
-        for matchers in events.values_mut() {
-            if let Some(matchers) = matchers.as_array_mut() {
-                matchers.retain(|matcher| !is_ours(matcher));
-            }
-        }
-        events.retain(|_, matchers| !matchers.as_array().is_some_and(|it| it.is_empty()));
-    }
-
-    write_settings(path, &settings)
-}
-
-pub(crate) fn read_settings(path: &Path) -> Result<Map<String, Value>> {
-    match std::fs::read_to_string(path) {
-        Ok(settings) if !settings.trim().is_empty() => serde_json::from_str(&settings)
-            .with_context(|| format!("reading {}", path.display())),
-        // No settings file yet, or an empty one: both mean "start from
-        // nothing", and the write below creates it.
-        Ok(_) => Ok(Map::new()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
-        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
-    }
-}
-
-pub(crate) fn write_settings(path: &Path, settings: &Map<String, Value>) -> Result<()> {
-    if let Some(directory) = path.parent() {
-        std::fs::create_dir_all(directory)
-            .with_context(|| format!("creating {}", directory.display()))?;
-    }
-    let mut written = serde_json::to_string_pretty(settings)?;
-    written.push('\n');
-    std::fs::write(path, written).with_context(|| format!("writing {}", path.display()))
-}
-
-/// The shell command every one of Bench's hooks runs: append this event to the
-/// file Bench reads. `cat` because the payload arrives on stdin and no part of
-/// it needs interpreting here.
-fn command() -> String {
-    format!("cat >> {}", shell_quote(&events_path()))
-}
-
-/// What marks a hook as Bench's: the file it appends to. Matching on the path
-/// rather than on the whole command means a user who edits the command around
-/// it still has their entry replaced rather than duplicated.
-fn marker() -> String {
-    events_path().to_string_lossy().into_owned()
-}
-
-fn is_ours(matcher: &Value) -> bool {
-    matcher
-        .get("hooks")
-        .and_then(Value::as_array)
-        .is_some_and(|hooks| {
-            hooks.iter().any(|hook| {
-                hook.get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|command| command.contains(&marker()))
-            })
-        })
-}
-
-/// Single-quoted for `sh`, which is what runs a hook's command. The data
-/// directory is under the user's home and can hold a space — `Application
-/// Support` does on every Mac.
-pub(crate) fn shell_quote(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
+    claude_files::uninstall_hooks(&claude_settings_path(), &events_path())
 }
 
 #[cfg(test)]
@@ -500,96 +342,11 @@ mod tests {
         );
     }
 
-    /// Installing twice must not leave two copies, and must not disturb a hook
-    /// the user wrote themselves.
     #[test]
-    fn our_hooks_are_recognised_by_the_file_they_append_to() {
-        let ours = json!({"hooks": [{"type": "command", "command": command()}]});
-        let theirs = json!({"hooks": [{"type": "command", "command": "echo hello"}]});
-
-        assert!(is_ours(&ours));
-        assert!(!is_ours(&theirs));
-    }
-
-    /// The file belongs to the user and holds things Bench knows nothing
-    /// about. Installing must add to it, never replace it — and installing
-    /// twice must not leave two copies of the same hook.
-    #[test]
-    fn installing_adds_to_the_users_settings_without_disturbing_them() {
-        let directory = tempfile::tempdir().expect("a temp dir");
-        let path = directory.path().join("settings.json");
-        std::fs::write(
-            &path,
-            r#"{
-                "model": "opus",
-                "hooks": {
-                    "Stop": [
-                        {"hooks": [{"type": "command", "command": "echo mine"}]}
-                    ]
-                }
-            }"#,
-        )
-        .expect("their settings");
-
-        install_at(&path).expect("install");
-        install_at(&path).expect("install again");
-
-        let settings: Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(
-            settings["model"], "opus",
-            "a key Bench knows nothing about is left alone"
-        );
-
-        let stop = settings["hooks"]["Stop"].as_array().unwrap();
-        assert_eq!(stop.len(), 2, "their hook, and exactly one of ours");
-        assert!(
-            stop.iter().any(|matcher| !is_ours(matcher)),
-            "their own Stop hook survives"
-        );
-        assert_eq!(
-            stop.iter().filter(|matcher| is_ours(matcher)).count(),
-            1,
-            "installing twice replaces rather than duplicates"
-        );
-        assert!(
-            settings["hooks"]["Notification"].is_array(),
-            "every event Bench asked for is installed"
-        );
-
-        uninstall_at(&path).expect("uninstall");
-
-        let settings: Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let stop = settings["hooks"]["Stop"].as_array().unwrap();
-        assert_eq!(stop.len(), 1, "ours is gone");
-        assert!(!is_ours(&stop[0]), "theirs is not");
-        assert!(
-            settings["hooks"].get("Notification").is_none(),
-            "an event only Bench wanted goes away with it"
-        );
-        assert_eq!(settings["model"], "opus");
-    }
-
-    /// A machine with no Claude Code settings yet is the ordinary first run.
-    #[test]
-    fn installing_creates_the_file_when_there_is_none() {
-        let directory = tempfile::tempdir().expect("a temp dir");
-        let path = directory.path().join("nested").join("settings.json");
-
-        install_at(&path).expect("install");
-
-        let settings: Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(is_ours(&settings["hooks"]["Stop"][0]));
-    }
-
-    #[test]
-    fn a_path_with_a_space_survives_the_shell() {
-        let quoted = shell_quote(Path::new("/Users/x/Application Support/Bench/agent-events.json"));
-        assert_eq!(
-            quoted,
-            "'/Users/x/Application Support/Bench/agent-events.json'"
-        );
+    fn every_event_bench_asks_for_has_a_state() {
+        for event in claude_files::HOOK_EVENTS {
+            assert!(state_of(event).is_some(), "{event} has no state");
+        }
+        assert_eq!(EVENTS.len(), claude_files::HOOK_EVENTS.len());
     }
 }

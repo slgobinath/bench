@@ -1705,19 +1705,25 @@ impl SshSocket {
         &self,
         remote_socket: &str,
         local_socket: &Path,
-    ) -> (util::command::Command, util::command::Command) {
-        let remove_stale = self.ssh_command(ShellKind::Posix, "rm", &["-f", remote_socket], false);
-        let mut forward = util::command::new_command("ssh");
-        forward
-            .args(self.ssh_command_options())
-            .args(["-O", "forward", "-R"])
-            .arg(format!("{remote_socket}:{}", local_socket.display()))
-            .args(self.connection_options.ssh_destination_args())
-            .envs(&self.envs)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        (remove_stale, forward)
+    ) -> ForwardSocketCommands {
+        let control = |operation: &str| {
+            let mut command = util::command::new_command("ssh");
+            command
+                .args(self.ssh_command_options())
+                .args(["-O", operation, "-R"])
+                .arg(format!("{remote_socket}:{}", local_socket.display()))
+                .args(self.connection_options.ssh_destination_args())
+                .envs(&self.envs)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command
+        };
+        ForwardSocketCommands {
+            cancel: control("cancel"),
+            remove_stale: self.ssh_command(ShellKind::Posix, "rm", &["-f", remote_socket], false),
+            forward: control("forward"),
+        }
     }
 
     fn ssh_command_options(&self) -> Vec<String> {
@@ -2269,9 +2275,31 @@ fn posix_working_dir_prefix(
     Ok(exec)
 }
 
+struct ForwardSocketCommands {
+    cancel: util::command::Command,
+    remove_stale: util::command::Command,
+    forward: util::command::Command,
+}
+
 async fn run_forward_socket_commands(
-    (mut remove_stale, mut forward): (util::command::Command, util::command::Command),
+    ForwardSocketCommands {
+        mut cancel,
+        mut remove_stale,
+        mut forward,
+    }: ForwardSocketCommands,
 ) -> Result<()> {
+    // The master answers a forward it already has with success and binds
+    // nothing, so once the socket below is removed a repeated forward would
+    // leave the host without one. Cancelling first makes the forward new. It
+    // fails when there is nothing to cancel, which is the usual case.
+    match cancel.output().await {
+        Ok(output) if !output.status.success() => log::debug!(
+            "cancelling an earlier socket forward: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Ok(_) => {}
+        Err(error) => log::debug!("cancelling an earlier socket forward: {error:#}"),
+    }
     remove_stale
         .output()
         .await

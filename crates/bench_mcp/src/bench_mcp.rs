@@ -25,8 +25,8 @@ use editor::Editor;
 use futures::FutureExt as _;
 use futures::channel::oneshot;
 use gpui::{
-    App, AppContext as _, AsyncApp, Entity, Global, PromptLevel, Task, TaskExt as _, WeakEntity,
-    WindowHandle, actions,
+    App, AppContext as _, AsyncApp, Entity, Global, PromptLevel, SharedString, Task, TaskExt as _,
+    WeakEntity, WindowHandle, actions,
 };
 use html_preview::{
     BrowserView, ClickOutcome, ClickTarget, ConsoleEntry, HtmlPreviewView, TypeOutcome,
@@ -295,14 +295,92 @@ fn containing_root<'a>(
         .max_by_key(|root| root.components().count())
 }
 
+/// The name `host` inputs take for this machine.
+const LOCAL_HOST: &str = "local";
+
+/// The host a tool's `host` input names: `None` for this machine.
+fn host_input(host: Option<&str>) -> Option<Option<&str>> {
+    let host = host?.trim();
+    Some((!host.is_empty() && host != LOCAL_HOST).then_some(host))
+}
+
+/// The window and panel listing the worktree at `root`, and the host it is
+/// on. `host` names the host. Without it, the worktree on the caller's own
+/// machine, or else the only one at that path.
+fn find_worktree(
+    root: &Path,
+    host: Option<&str>,
+    context: &ToolContext,
+    cx: &App,
+) -> Result<(
+    WindowHandle<MultiWorkspace>,
+    Entity<WorktreePanel>,
+    Option<String>,
+)> {
+    let mut candidates: Vec<(WindowHandle<MultiWorkspace>, Entity<WorktreePanel>, Option<String>)> =
+        Vec::new();
+    for (window, panel, projects) in window_projects(cx) {
+        for project in projects {
+            let has_worktree = project
+                .worktrees
+                .iter()
+                .any(|worktree| worktree.root.as_deref() == Some(root));
+            let host = project.host.map(|host| host.to_string());
+            if has_worktree && !candidates.iter().any(|(_, _, known)| *known == host) {
+                candidates.push((window, panel.clone(), host));
+            }
+        }
+    }
+    let hosts: Vec<Option<String>> = candidates.iter().map(|(_, _, host)| host.clone()).collect();
+    let host = choose_host(root, &hosts, host_input(host), context.client_host.as_deref())?;
+    let index = candidates
+        .iter()
+        .position(|(_, _, known)| *known == host)
+        .context("the worktree list changed while it was being read")?;
+    Ok(candidates.swap_remove(index))
+}
+
+/// Which of the hosts a worktree at `root` is on is meant: the one `wanted`
+/// names, or else the caller's `own`, or else the only one.
+fn choose_host(
+    root: &Path,
+    hosts: &[Option<String>],
+    wanted: Option<Option<&str>>,
+    own: Option<&str>,
+) -> Result<Option<String>> {
+    let wanted = match wanted {
+        Some(wanted) => wanted,
+        None => match hosts {
+            [only] if only.as_deref() != own => only.as_deref(),
+            _ => own,
+        },
+    };
+    if hosts.iter().any(|host| host.as_deref() == wanted) {
+        return Ok(wanted.map(str::to_owned));
+    }
+    anyhow::ensure!(!hosts.is_empty(), "{} is not a worktree Bench lists", root.display());
+    let names: Vec<&str> = hosts
+        .iter()
+        .map(|host| host.as_deref().unwrap_or(LOCAL_HOST))
+        .collect();
+    anyhow::bail!(
+        "{} is not a worktree Bench lists on {}; it is on {}. Pass `host`.",
+        root.display(),
+        wanted.unwrap_or("this machine"),
+        names.join(", ")
+    )
+}
+
 #[derive(Clone)]
 struct ListProjects;
 
 /// Lists the projects open in Bench and every git worktree of each, with the
-/// branch it has checked out, its title, and the agents and other processes
-/// running in its terminals. The worktree the caller is working in is marked
-/// `is_current`, and the caller itself among its agents `is_you`. An agent's
-/// `id` is what `send_to_agent` and the other agent tools take.
+/// host it is on, the branch it has checked out, its title, and the agents
+/// and other processes running in its terminals. The worktree the caller is
+/// working in is marked `is_current`, and the caller itself among its agents
+/// `is_you`. An agent's `id` is what `send_to_agent` and the other agent
+/// tools take. Pass a worktree's `host` along with its `path` to the tools
+/// that take a worktree.
 #[derive(Deserialize, JsonSchema)]
 struct ListProjectsInput {}
 
@@ -314,6 +392,8 @@ struct ListProjectsOutput {
 #[derive(Serialize, JsonSchema)]
 struct ProjectOutput {
     name: String,
+    /// The SSH host the project is on, or null for this machine.
+    host: Option<String>,
     /// The project's main checkout. Pass it as `project` to `create_worktree`.
     root: Option<PathBuf>,
     /// Whether Bench has any of the project's worktrees open.
@@ -328,6 +408,8 @@ struct ProjectOutput {
 struct WorktreeOutput {
     name: String,
     path: Option<PathBuf>,
+    /// The SSH host the worktree is on, or null for this machine.
+    host: Option<String>,
     branch: Option<String>,
     title: Option<String>,
     /// Whether Bench has the worktree open.
@@ -343,8 +425,8 @@ struct WorktreeOutput {
     /// Commands running in its terminals that are not agents, such as dev
     /// servers.
     processes: Vec<String>,
-    /// The Claude agents running in its terminals on this machine, by the id
-    /// the agent tools take.
+    /// The Claude agents running in its terminals, by the id the agent tools
+    /// take.
     agents: Vec<agents::AgentListing>,
 }
 
@@ -368,29 +450,39 @@ impl McpServerTool for ListProjects {
             let mut listings: Vec<ProjectListing> = Vec::new();
             for (_, _, projects) in window_projects(cx) {
                 for project in projects {
-                    let already_listed = listings
-                        .iter()
-                        .any(|listed| listed.root.is_some() && listed.root == project.root);
+                    let already_listed = listings.iter().any(|listed| {
+                        listed.root.is_some()
+                            && listed.root == project.root
+                            && listed.host == project.host
+                    });
                     if !already_listed {
                         listings.push(project);
                     }
                 }
             }
-            let agents_by_root: HashMap<PathBuf, Vec<agents::AgentListing>> = listings
-                .iter()
-                .flat_map(|project| &project.worktrees)
-                .filter_map(|worktree| worktree.root.clone())
-                .map(|root| {
-                    let agents = agents::agents_in(&root, &context, cx);
-                    (root, agents)
-                })
-                .collect();
+            let agents_by_root: HashMap<(Option<SharedString>, PathBuf), Vec<agents::AgentListing>> =
+                listings
+                    .iter()
+                    .flat_map(|project| {
+                        project
+                            .worktrees
+                            .iter()
+                            .map(|worktree| (project.host.clone(), worktree))
+                    })
+                    .filter_map(|(host, worktree)| Some((host, worktree.root.clone()?)))
+                    .map(|(host, root)| {
+                        let agents = agents::agents_in(&root, host.as_deref(), &context, cx);
+                        ((host, root), agents)
+                    })
+                    .collect();
             (listings, agents_by_root)
         });
 
+        let caller_host = context.client_host.as_deref();
         let current = context.client_directory.as_deref().and_then(|directory| {
             let roots = listings
                 .iter()
+                .filter(|project| project.host.as_deref() == caller_host)
                 .flat_map(|project| &project.worktrees)
                 .filter_map(|worktree| worktree.root.as_deref());
             containing_root(roots, directory).map(Path::to_path_buf)
@@ -400,6 +492,7 @@ impl McpServerTool for ListProjects {
             .into_iter()
             .map(|project| ProjectOutput {
                 name: project.name.to_string(),
+                host: project.host.as_ref().map(ToString::to_string),
                 root: project.root,
                 is_open: project.is_open,
                 linear_team: project.linear_team.map(|team| team.key),
@@ -407,12 +500,15 @@ impl McpServerTool for ListProjects {
                     .worktrees
                     .into_iter()
                     .map(|worktree| WorktreeOutput {
-                        is_current: current.is_some() && worktree.root == current,
+                        is_current: current.is_some()
+                            && worktree.root == current
+                            && project.host.as_deref() == caller_host,
                         agents: worktree
                             .root
-                            .as_ref()
-                            .and_then(|root| agents_by_root.remove(root))
+                            .clone()
+                            .and_then(|root| agents_by_root.remove(&(project.host.clone(), root)))
                             .unwrap_or_default(),
+                        host: project.host.as_ref().map(ToString::to_string),
                         name: worktree.name.to_string(),
                         path: worktree.root,
                         branch: worktree.branch.map(|branch| branch.to_string()),
@@ -458,6 +554,9 @@ struct BoardInput {
 struct BoardOutput {
     /// The project's main checkout, where the board is open.
     project: PathBuf,
+    /// The SSH host the project is on, or null for this machine. Pass it with
+    /// a worktree's `path` to the tools that take a worktree.
+    host: Option<String>,
     /// How long ago git and GitHub were last asked, absent before the first
     /// check has finished.
     checked_seconds_ago: Option<u64>,
@@ -500,26 +599,37 @@ struct BoardRepositoryOutput {
 }
 
 /// The open board for the project the client is working in, or else the
-/// only one open.
-fn find_board(directory: Option<&Path>, cx: &App) -> Result<Entity<BoardView>> {
-    let mut boards: Vec<Entity<BoardView>> = Vec::new();
+/// only one open, with the host its project is on.
+fn find_board(
+    directory: Option<&Path>,
+    client_host: Option<&str>,
+    cx: &App,
+) -> Result<(Entity<BoardView>, Option<String>)> {
+    let mut boards: Vec<(Entity<BoardView>, Option<String>)> = Vec::new();
     for window in windows(cx) {
         let Ok(multi_workspace) = window.read(cx) else {
             continue;
         };
         for workspace in multi_workspace.workspaces() {
-            boards.extend(workspace.read(cx).items_of_type::<BoardView>(cx));
+            let host = host_name(workspace, cx);
+            boards.extend(
+                workspace
+                    .read(cx)
+                    .items_of_type::<BoardView>(cx)
+                    .map(|board| (board, host.clone())),
+            );
         }
     }
     let ours = directory.and_then(|directory| {
         boards
             .iter()
-            .find(|board| {
+            .find(|(board, host)| {
                 let main_root = board.read(cx).main_root();
-                directory.starts_with(main_root)
-                    || main_root
-                        .parent()
-                        .is_some_and(|parent| directory.starts_with(parent))
+                host.as_deref() == client_host
+                    && (directory.starts_with(main_root)
+                        || main_root
+                            .parent()
+                            .is_some_and(|parent| directory.starts_with(parent)))
             })
             .cloned()
     });
@@ -590,7 +700,13 @@ impl McpServerTool for Board {
         context: ToolContext,
         cx: &mut AsyncApp,
     ) -> Result<ToolResponse<Self::Output>> {
-        let board = cx.update(|cx| find_board(context.client_directory.as_deref(), cx))?;
+        let (board, host) = cx.update(|cx| {
+            find_board(
+                context.client_directory.as_deref(),
+                context.client_host.as_deref(),
+                cx,
+            )
+        })?;
         if input.refresh {
             cx.update(|cx| board.update(cx, |board, cx| board.refresh(cx)));
             let started = std::time::Instant::now();
@@ -606,6 +722,7 @@ impl McpServerTool for Board {
             let board = board.read(cx);
             BoardOutput {
                 project: board.main_root().to_path_buf(),
+                host,
                 checked_seconds_ago: board.scanned_at().map(|at| at.elapsed().as_secs()),
                 worktrees: board
                     .entries(cx)
@@ -624,16 +741,21 @@ struct FocusWorktree;
 /// Shows the user a worktree: makes it the one Bench's window shows, opening
 /// it if it is not open, so the user can answer its agent there. Use it when a
 /// worktree needs the user in person, such as an agent stopped at a
-/// permission prompt. Pass the worktree's `path` from `board` or
+/// permission prompt. Pass the worktree's `path` and `host` from `board` or
 /// `list_projects`.
 #[derive(Deserialize, JsonSchema)]
 struct FocusWorktreeInput {
     worktree: String,
+    /// The SSH host the worktree is on, as `list_projects` gives it, or
+    /// `local` for this machine. Defaults to your own machine.
+    #[serde(default)]
+    host: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
 struct FocusWorktreeOutput {
     path: PathBuf,
+    host: Option<String>,
 }
 
 impl McpServerTool for FocusWorktree {
@@ -655,27 +777,18 @@ impl McpServerTool for FocusWorktree {
     async fn run(
         &self,
         input: Self::Input,
-        _context: ToolContext,
+        context: ToolContext,
         cx: &mut AsyncApp,
     ) -> Result<ToolResponse<Self::Output>> {
         let root = PathBuf::from(&input.worktree);
-        let (window, panel) = cx
-            .update(|cx| {
-                window_projects(cx)
-                    .into_iter()
-                    .find(|(_, _, projects)| {
-                        projects
-                            .iter()
-                            .flat_map(|project| &project.worktrees)
-                            .any(|worktree| worktree.root.as_deref() == Some(root.as_path()))
-                    })
-                    .map(|(window, panel, _)| (window, panel))
-            })
-            .with_context(|| format!("{} is not a worktree Bench lists", root.display()))?;
+        let (window, panel, host) =
+            cx.update(|cx| find_worktree(&root, input.host.as_deref(), &context, cx))?;
         cx.update_window(window.into(), |_, window, cx| {
-            panel.update(cx, |panel, cx| panel.show_worktree(&root, window, cx))
+            panel.update(cx, |panel, cx| {
+                panel.show_worktree(&root, host.as_deref(), window, cx)
+            })
         })??;
-        respond(FocusWorktreeOutput { path: root })
+        respond(FocusWorktreeOutput { path: root, host })
     }
 }
 
@@ -686,11 +799,16 @@ struct DeleteWorktree;
 /// it. Bench asks the user first, in a dialog that names what is deleted,
 /// uncommitted work included, and the call waits for the answer. Use it for a
 /// worktree whose work is done, such as one `board` shows as merged. Pass the
-/// worktree's `path` from `board` or `list_projects`. The repository's own
-/// checkout, and the worktree the caller is working in, cannot be deleted.
+/// worktree's `path` and `host` from `board` or `list_projects`. The
+/// repository's own checkout, and the worktree the caller is working in,
+/// cannot be deleted.
 #[derive(Deserialize, JsonSchema)]
 struct DeleteWorktreeInput {
     worktree: String,
+    /// The SSH host the worktree is on, as `list_projects` gives it, or
+    /// `local` for this machine. Defaults to your own machine.
+    #[serde(default)]
+    host: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -723,33 +841,25 @@ impl McpServerTool for DeleteWorktree {
         cx: &mut AsyncApp,
     ) -> Result<ToolResponse<Self::Output>> {
         let root = PathBuf::from(&input.worktree);
+        let (window, panel, host) =
+            cx.update(|cx| find_worktree(&root, input.host.as_deref(), &context, cx))?;
         // Deleting it would end the terminal the caller runs in, and with it
         // the call waiting on the answer.
-        if context
-            .client_directory
-            .as_deref()
-            .is_some_and(|directory| directory.starts_with(&root))
+        if host == context.client_host
+            && context
+                .client_directory
+                .as_deref()
+                .is_some_and(|directory| directory.starts_with(&root))
         {
             anyhow::bail!(
                 "{} is the worktree you are working in; it can only be deleted from another one",
                 root.display()
             );
         }
-        let (window, panel) = cx
-            .update(|cx| {
-                window_projects(cx)
-                    .into_iter()
-                    .find(|(_, _, projects)| {
-                        projects
-                            .iter()
-                            .flat_map(|project| &project.worktrees)
-                            .any(|worktree| worktree.root.as_deref() == Some(root.as_path()))
-                    })
-                    .map(|(window, panel, _)| (window, panel))
-            })
-            .with_context(|| format!("{} is not a worktree Bench lists", root.display()))?;
         let deletion = cx.update_window(window.into(), |_, window, cx| {
-            panel.update(cx, |panel, cx| panel.delete_worktree_at(&root, window, cx))
+            panel.update(cx, |panel, cx| {
+                panel.delete_worktree_at(&root, host.as_deref(), window, cx)
+            })
         })?;
         let deleted = deletion.await? == WorktreeDeletion::Deleted;
         respond(DeleteWorktreeOutput {
@@ -793,6 +903,11 @@ struct CreateWorktreeInput {
     /// in.
     #[serde(default)]
     project: Option<String>,
+    /// The SSH host the project is on, as `list_projects` gives it, or
+    /// `local` for this machine. Needed only when projects of the same name
+    /// or root are open on several machines.
+    #[serde(default)]
+    host: Option<String>,
     /// Start a Claude agent in a terminal in the new worktree.
     #[serde(default)]
     start_agent: bool,
@@ -805,6 +920,8 @@ struct CreateWorktreeInput {
 #[derive(Serialize, JsonSchema)]
 struct CreateWorktreeOutput {
     path: PathBuf,
+    /// The SSH host it was created on, or null for this machine.
+    host: Option<String>,
     /// The project it was created in.
     project: String,
 }
@@ -845,11 +962,12 @@ impl McpServerTool for CreateWorktree {
             }
             None => None,
         };
-        let (window, panel, root, project_name) = cx.update(|cx| {
+        let (window, panel, root, host, project_name) = cx.update(|cx| {
             find_project(
                 input.project.as_deref(),
+                input.host.as_deref(),
                 issue.as_deref(),
-                context.client_directory.as_deref(),
+                &context,
                 cx,
             )
         })?;
@@ -859,6 +977,7 @@ impl McpServerTool for CreateWorktree {
             panel.update(cx, |panel, cx| {
                 panel.create_worktree_in_project(
                     &root,
+                    host.as_deref(),
                     input.name.map(Into::into),
                     input.description.map(Into::into),
                     issue,
@@ -872,28 +991,33 @@ impl McpServerTool for CreateWorktree {
         let path = created.await?;
         respond(CreateWorktreeOutput {
             path,
+            host,
             project: project_name,
         })
     }
 }
 
-/// The window, panel, root and name of the project a worktree goes in.
+/// The window, panel, root, host and name of the project a worktree goes in.
 ///
-/// The one `project` names, when it names one. For an issue, the project
-/// linked to the issue's Linear team, as Bench's own "worktree for issue"
-/// command picks it. Otherwise, or when several projects share the team, the
-/// one `client_directory` is in.
+/// The one `project` names, when it names one, on `host` when that is given
+/// and otherwise preferring the caller's own machine. For an issue, the
+/// project linked to the issue's Linear team, as Bench's own "worktree for
+/// issue" command picks it. Otherwise, or when several projects share the
+/// team, the one the caller is working in.
 fn find_project(
     project: Option<&str>,
+    host: Option<&str>,
     issue: Option<&Issue>,
-    client_directory: Option<&Path>,
+    context: &ToolContext,
     cx: &App,
 ) -> Result<(
     WindowHandle<MultiWorkspace>,
     Entity<WorktreePanel>,
     PathBuf,
+    Option<String>,
     String,
 )> {
+    let wanted_host = host_input(host);
     // A project open in several windows is one project.
     let mut candidates: Vec<(
         WindowHandle<MultiWorkspace>,
@@ -902,14 +1026,24 @@ fn find_project(
     )> = Vec::new();
     for (window, panel, projects) in window_projects(cx) {
         for project in projects {
-            let already_listed = candidates
-                .iter()
-                .any(|(_, _, listed)| listed.root.is_some() && listed.root == project.root);
+            if let Some(wanted) = wanted_host
+                && project.host.as_deref() != wanted
+            {
+                continue;
+            }
+            let already_listed = candidates.iter().any(|(_, _, listed)| {
+                listed.root.is_some() && listed.root == project.root && listed.host == project.host
+            });
             if !already_listed {
                 candidates.push((window, panel.clone(), project));
             }
         }
     }
+    let caller_host = context.client_host.as_deref();
+    // The caller's own machine first, so that the first match is the one it
+    // most likely means.
+    candidates.sort_by_key(|(_, _, listing)| listing.host.as_deref() != caller_host);
+    let client_directory = context.client_directory.as_deref();
 
     let named = |listing: &ProjectListing, project: &str| {
         listing.root.as_deref() == Some(Path::new(project)) || listing.name.as_ref() == project
@@ -919,6 +1053,9 @@ fn find_project(
     // well as the outer one does, and the deeper one is the one it is in.
     let client_depth = |listing: &ProjectListing| {
         let directory = client_directory?;
+        if listing.host.as_deref() != caller_host {
+            return None;
+        }
         let roots = listing
             .worktrees
             .iter()
@@ -936,12 +1073,35 @@ fn find_project(
     };
 
     let index = if let Some(project) = project {
-        candidates
+        let matching: Vec<usize> = candidates
             .iter()
-            .position(|(_, _, listing)| named(listing, project))
-            .with_context(|| {
-                format!("No project named or rooted at “{project}” is open in Bench")
-            })?
+            .enumerate()
+            .filter(|(_, (_, _, listing))| named(listing, project))
+            .map(|(index, _)| index)
+            .collect();
+        let on_caller_host = matching.iter().copied().find(|index| {
+            candidates
+                .get(*index)
+                .is_some_and(|(_, _, listing)| listing.host.as_deref() == caller_host)
+        });
+        match (matching.as_slice(), on_caller_host) {
+            ([], _) => anyhow::bail!("No project named or rooted at “{project}” is open in Bench"),
+            (_, Some(index)) => index,
+            ([index], None) => *index,
+            (_, None) => {
+                let hosts: Vec<String> = matching
+                    .iter()
+                    .filter_map(|index| candidates.get(*index))
+                    .map(|(_, _, listing)| {
+                        listing.host.as_deref().unwrap_or(LOCAL_HOST).to_owned()
+                    })
+                    .collect();
+                anyhow::bail!(
+                    "A project named or rooted at “{project}” is open on {}; pass `host`",
+                    hosts.join(", ")
+                )
+            }
+        }
     } else {
         let on_team: Vec<(usize, &ProjectListing)> = candidates
             .iter()
@@ -994,7 +1154,13 @@ fn find_project(
     let root = listing
         .root
         .with_context(|| format!("The project “{}” has no folder", listing.name))?;
-    Ok((window, panel, root, listing.name.to_string()))
+    Ok((
+        window,
+        panel,
+        root,
+        listing.host.map(|host| host.to_string()),
+        listing.name.to_string(),
+    ))
 }
 
 #[derive(Clone)]
@@ -2312,4 +2478,48 @@ fn install_on_host(
         workspace.update(cx, |workspace, cx| toast(message, workspace, cx))
     })
     .detach_and_log_err(cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hosts(names: &[Option<&str>]) -> Vec<Option<String>> {
+        names.iter().map(|name| name.map(str::to_owned)).collect()
+    }
+
+    #[test]
+    fn local_names_this_machine() {
+        assert_eq!(host_input(None), None);
+        assert_eq!(host_input(Some("local")), Some(None));
+        assert_eq!(host_input(Some(" ")), Some(None));
+        assert_eq!(host_input(Some("server")), Some(Some("server")));
+    }
+
+    #[test]
+    fn a_worktree_on_several_machines_defaults_to_the_callers() -> Result<()> {
+        let root = Path::new("/home/me/bench/app/fix");
+        let both = hosts(&[None, Some("server")]);
+
+        assert_eq!(choose_host(root, &both, None, None)?, None);
+        assert_eq!(choose_host(root, &both, None, Some("server"))?, Some("server".into()));
+        assert_eq!(choose_host(root, &both, Some(Some("server")), None)?, Some("server".into()));
+        assert_eq!(choose_host(root, &both, Some(None), Some("server"))?, None);
+        assert!(choose_host(root, &both, Some(Some("other")), None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_worktree_on_one_machine_is_found_from_any() -> Result<()> {
+        let root = Path::new("/home/me/bench/app/fix");
+        let remote_only = hosts(&[Some("server")]);
+
+        assert_eq!(choose_host(root, &remote_only, None, None)?, Some("server".into()));
+        assert!(
+            choose_host(root, &remote_only, Some(None), None).is_err(),
+            "asking for this machine by name is not a default to override"
+        );
+        assert!(choose_host(root, &[], None, None).is_err());
+        Ok(())
+    }
 }

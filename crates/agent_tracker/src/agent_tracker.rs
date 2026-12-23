@@ -43,12 +43,19 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use anyhow::{Context as _, Result};
 use gpui::{
-    App, AppContext as _, Context, Entity, EntityId, EventEmitter, Global, SharedString,
-    Subscription, SystemNotification, Task, WeakEntity,
+    App, AppContext as _, Context, Entity, EntityId, EventEmitter, Global,
+    SharedString, Subscription, SystemNotification, Task, WeakEntity,
+};
+use remote::{RemoteClient, RemoteConnectionIdentity};
+use rpc::{
+    AnyProtoClient,
+    proto::{self, REMOTE_SERVER_PROJECT_ID},
 };
 use settings::Settings as _;
 use terminal::Terminal;
+use workspace::MultiWorkspace;
 
 pub use activity::{
     Activity, FeedEntry, Phase, PhaseSource, PhaseSpan, Subagent, Todo, TodoStatus,
@@ -149,6 +156,12 @@ const REPORT_TRUSTED_FOR: Duration = Duration::from_secs(300);
 const EVENTS_MAX_BYTES: u64 = 1 << 20;
 const REPORTS_KEPT_FOR: Duration = Duration::from_secs(3600);
 
+/// How much of a transcript on a remote host one request reads, and how many
+/// requests one read of it makes at most, so that the first read of a long
+/// session catches up over a few sweeps rather than in one large message.
+const REMOTE_TRANSCRIPT_CHUNK: u64 = 4 << 20;
+const REMOTE_TRANSCRIPT_CHUNKS: usize = 4;
+
 /// What an agent is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AgentState {
@@ -209,8 +222,13 @@ struct Watched {
     command: Option<SharedString>,
     directory: Option<PathBuf>,
     /// The agent's process, which names its own transcript; see
-    /// [`claude_model`].
+    /// [`claude_model`]. On the remote host, for a remote terminal.
     process_id: Option<u32>,
+    /// The remote host the terminal's shell runs on, once the project it
+    /// belongs to has been found. Its agent's hooks and transcript are on
+    /// that host, not here.
+    host: Option<RemoteConnectionIdentity>,
+    remote: bool,
     state: AgentState,
     /// When this terminal last produced output, which is the whole of the
     /// heuristic's evidence for "working".
@@ -312,8 +330,35 @@ struct DetachedFound {
     transcript: Option<activity::TranscriptProgress>,
 }
 
+/// What Bench reads from one remote host about the agents running there:
+/// what the hooks there report, and the transcripts there.
+struct HostAgents {
+    name: SharedString,
+    client: Entity<RemoteClient>,
+    reports: hooks::HookReports,
+    /// The read of the host's events file and transcripts in flight.
+    reading: Option<Task<()>>,
+}
+
+/// One remote agent whose transcript a read of its host reads on in.
+struct RemoteTranscriptRequest {
+    terminal: EntityId,
+    directory: PathBuf,
+    process_id: Option<u32>,
+    previous: Option<claude_model::Probe>,
+    transcript: Option<activity::TranscriptProgress>,
+}
+
+/// What one read of a remote host found. A transcript that could not be
+/// read is left out, so that what was known stays.
+struct HostRead {
+    events: Option<hooks::Appended>,
+    transcripts: Vec<(EntityId, TranscriptRead)>,
+}
+
 pub struct AgentTracker {
     watched: HashMap<EntityId, Watched>,
+    hosts: HashMap<RemoteConnectionIdentity, HostAgents>,
     detached: Vec<Detached>,
     detached_processes: Vec<DetachedProcess>,
     /// What the terminals' programs are listening on, as of the last scan.
@@ -380,6 +425,7 @@ impl AgentTracker {
 
         Self {
             watched: HashMap::new(),
+            hosts: HashMap::new(),
             detached: Vec::new(),
             detached_processes: Vec::new(),
             ports: Vec::new(),
@@ -497,6 +543,7 @@ impl AgentTracker {
                             this.take_models(models, cx);
                             this.take_claude_usage(usage, cx);
                             this.sweep(appended, cx);
+                            this.read_hosts(cx);
                             this.take_detached(detached, cx);
                             this.take_ports(ports, cx);
                         })
@@ -515,7 +562,7 @@ impl AgentTracker {
     fn model_requests(&self) -> Vec<ModelRequest> {
         self.watched
             .iter()
-            .filter(|(_, watched)| watched.command.is_some())
+            .filter(|(_, watched)| watched.command.is_some() && !watched.remote)
             .filter_map(|(id, watched)| {
                 Some(ModelRequest {
                     terminal: *id,
@@ -674,6 +721,8 @@ impl AgentTracker {
                 command: None,
                 directory: None,
                 process_id: None,
+                host: None,
+                remote: false,
                 state: AgentState::Idle,
                 last_output: Instant::now(),
                 bell: false,
@@ -694,6 +743,10 @@ impl AgentTracker {
 
         let reported = self.reports.ingest(appended, now);
         self.reports.prune(now, REPORTS_KEPT_FOR);
+        for host in self.hosts.values_mut() {
+            host.reports.prune(now, REPORTS_KEPT_FOR);
+        }
+        let terminal_hosts = self.find_hosts(cx);
 
         let mut changed = false;
         let mut any_working = false;
@@ -717,6 +770,11 @@ impl AgentTracker {
                 command.is_none() && terminal.read(cx).foreground_process_is_shell() == Some(false)
             });
             let directory = terminal.read(cx).working_directory();
+            watched.remote = terminal.read(cx).is_remote_terminal();
+            watched.host = watched
+                .remote
+                .then(|| terminal_hosts.get(&watched.terminal.entity_id()).cloned())
+                .flatten();
 
             let was = watched.had_agent.then_some(watched.state);
             let bell = std::mem::take(&mut watched.bell);
@@ -736,11 +794,23 @@ impl AgentTracker {
                 return true;
             };
             changed |= watched.running.take().is_some();
-            watched.process_id = terminal.read(cx).foreground_process_id();
+            watched.process_id = if watched.remote {
+                terminal.read(cx).remote_foreground_process_id()
+            } else {
+                terminal.read(cx).foreground_process_id()
+            };
 
+            // A remote agent's hooks report on its host, which is read on its
+            // own; until its host is known, nothing reports on it.
+            let reports = match &watched.host {
+                Some(host) => self.hosts.get(host).map(|host| &host.reports),
+                None if watched.remote => None,
+                None => Some(&self.reports),
+            };
             let reported = directory
                 .as_deref()
-                .and_then(|directory| self.reports.for_directory(directory))
+                .zip(reports)
+                .and_then(|(directory, reports)| reports.for_directory(directory))
                 .filter(|report| is_trusted(report, now));
 
             let state = match reported {
@@ -805,14 +875,17 @@ impl AgentTracker {
     pub fn agents(&self) -> Vec<AgentEntry<'_>> {
         let attached = self.watched.iter().filter_map(|(terminal, watched)| {
             let command = watched.command.clone()?;
+            let host = watched.host.as_ref().and_then(|host| self.hosts.get(host));
             Some(AgentEntry {
                 id: SharedString::from(format!("terminal-{terminal}")),
                 terminal: Some(*terminal),
+                host: host.map(|host| host.name.clone()),
                 command,
                 directory: watched.directory.as_deref(),
                 state: watched.state,
                 model: watched.model.as_ref().and_then(|probe| probe.model.clone()),
                 question: self.question_for(
+                    host.map_or(&self.reports, |host| &host.reports),
                     watched.state,
                     watched.model.as_ref(),
                     watched.directory.as_deref(),
@@ -824,11 +897,13 @@ impl AgentTracker {
         let detached = self.detached.iter().map(|detached| AgentEntry {
             id: SharedString::from(format!("session-{}", detached.session_id)),
             terminal: None,
+            host: None,
             command: SharedString::new_static("claude"),
             directory: Some(detached.directory.as_path()),
             state: detached.state,
             model: detached.model.as_ref().and_then(|probe| probe.model.clone()),
             question: self.question_for(
+                &self.reports,
                 detached.state,
                 detached.model.as_ref(),
                 Some(&detached.directory),
@@ -845,6 +920,7 @@ impl AgentTracker {
     /// allowed to run.
     fn question_for(
         &self,
+        reports: &hooks::HookReports,
         state: AgentState,
         probe: Option<&claude_model::Probe>,
         directory: Option<&Path>,
@@ -854,8 +930,8 @@ impl AgentTracker {
         }
         probe
             .and_then(claude_model::Probe::session_id)
-            .and_then(|session_id| self.reports.report(session_id))
-            .or_else(|| self.reports.for_directory(directory?))
+            .and_then(|session_id| reports.report(session_id))
+            .or_else(|| reports.for_directory(directory?))
             .and_then(|report| report.question.clone())
     }
 
@@ -1010,15 +1086,29 @@ impl AgentTracker {
     }
 
     /// The terminals whose foreground process is `process`: on this machine,
-    /// or with `remote`, on an SSH host, where ids from different hosts can
-    /// coincide.
-    pub fn terminals_running(&self, process: u32, remote: bool, cx: &App) -> Vec<Entity<Terminal>> {
+    /// or on the remote host named `host`, where ids from different hosts
+    /// can coincide. A remote terminal whose host is not known yet counts as
+    /// being on any host.
+    pub fn terminals_running(
+        &self,
+        process: u32,
+        host: Option<&str>,
+        cx: &App,
+    ) -> Vec<Entity<Terminal>> {
         self.watched
             .values()
+            .filter(|watched| match host {
+                Some(host) => watched
+                    .host
+                    .as_ref()
+                    .and_then(|known| self.hosts.get(known))
+                    .is_none_or(|known| known.name.as_ref() == host),
+                None => true,
+            })
             .filter_map(|watched| watched.terminal.upgrade())
             .filter(|terminal| {
                 let terminal = terminal.read(cx);
-                let foreground = if remote {
+                let foreground = if host.is_some() {
                     terminal.remote_foreground_process_id()
                 } else {
                     terminal.foreground_process_id()
@@ -1026,6 +1116,79 @@ impl AgentTracker {
                 foreground == Some(process)
             })
             .collect()
+    }
+
+    /// The connection to the remote host a terminal's shell runs on, for a
+    /// remote terminal whose host is known.
+    pub fn remote_client(&self, terminal: EntityId) -> Option<Entity<RemoteClient>> {
+        let host = self.watched.get(&terminal)?.host.as_ref()?;
+        Some(self.hosts.get(host)?.client.clone())
+    }
+
+    /// The name of the remote host a terminal's shell runs on, as its
+    /// project's connection names it.
+    pub fn host_name(&self, terminal: EntityId) -> Option<SharedString> {
+        let host = self.watched.get(&terminal)?.host.as_ref()?;
+        Some(self.hosts.get(host)?.name.clone())
+    }
+
+    /// The conversation of the agent in one terminal after byte `offset` of
+    /// its transcript, and the offset to read on from next time, wherever
+    /// the transcript is.
+    pub fn conversation(
+        &self,
+        terminal: EntityId,
+        offset: u64,
+        cx: &App,
+    ) -> Task<Result<(Vec<activity::ConversationEntry>, u64)>> {
+        let Some(path) = self.transcript_path(terminal).map(Path::to_path_buf) else {
+            return Task::ready(Err(anyhow::anyhow!(
+                "Bench hasn't found the agent's transcript yet; try again in a moment"
+            )));
+        };
+        let is_remote = self
+            .watched
+            .get(&terminal)
+            .is_some_and(|watched| watched.remote);
+        if !is_remote {
+            return cx.background_spawn(async move { activity::read_conversation(&path, offset) });
+        }
+        let Some(client) = self.remote_client(terminal) else {
+            return Task::ready(Err(anyhow::anyhow!(
+                "Bench isn't connected to the agent's host"
+            )));
+        };
+        let proto_client = client.read(cx).proto_client();
+        cx.background_spawn(async move {
+            let mut entries = Vec::new();
+            let mut offset = offset;
+            loop {
+                let response = proto_client
+                    .request(proto::ReadAgentTranscript {
+                        project_id: REMOTE_SERVER_PROJECT_ID,
+                        path: Some(path.to_string_lossy().into_owned()),
+                        pid: None,
+                        directory: String::new(),
+                        offset,
+                        max_bytes: REMOTE_TRANSCRIPT_CHUNK,
+                        // No transcript changed at the end of time, so the
+                        // host sends no tail: only the model is read from it.
+                        known_modified_ms: Some(u64::MAX),
+                    })
+                    .await
+                    .context("reading the agent's transcript on its host")?;
+                anyhow::ensure!(
+                    response.path.is_some(),
+                    "the agent's transcript is gone from its host"
+                );
+                let (read, next) = activity::conversation_in(&response.appended, offset);
+                entries.extend(read);
+                if next == offset || next >= response.length {
+                    return Ok((entries, next));
+                }
+                offset = next;
+            }
+        })
     }
 
     /// What the agent in one terminal is doing, if that terminal has one.
@@ -1115,8 +1278,224 @@ impl AgentTracker {
     /// Whether any hook has reported, which is how the UI can say that the
     /// exact half of this is switched on.
     pub fn has_hook_reports(&self) -> bool {
-        !self.reports.is_empty()
+        !self.reports.is_empty() || self.hosts.values().any(|host| !host.reports.is_empty())
     }
+
+    /// The remote host of every remote terminal in a project of Bench's
+    /// windows, keeping each host's connection current.
+    fn find_hosts(&mut self, cx: &App) -> HashMap<EntityId, RemoteConnectionIdentity> {
+        let mut terminal_hosts = HashMap::new();
+        if !self.watched.values().any(|watched| watched.remote) {
+            return terminal_hosts;
+        }
+        let multi_workspaces = cx
+            .windows()
+            .into_iter()
+            .filter_map(|window| window.downcast::<MultiWorkspace>())
+            .filter_map(|window| window.entity(cx).ok());
+        for multi_workspace in multi_workspaces {
+            for workspace in multi_workspace.read(cx).workspaces() {
+                let project = workspace.read(cx).project().read(cx);
+                let Some(client) = project.remote_client() else {
+                    continue;
+                };
+                if project.is_disconnected(cx) {
+                    continue;
+                }
+                let options = client.read(cx).connection_options();
+                let identity = RemoteConnectionIdentity::from(&options);
+                for terminal in project.local_terminal_handles() {
+                    terminal_hosts.insert(terminal.entity_id(), identity.clone());
+                }
+                match self.hosts.get_mut(&identity) {
+                    Some(host) => host.client = client,
+                    None => {
+                        self.hosts.insert(
+                            identity,
+                            HostAgents {
+                                name: options.display_name().into(),
+                                client,
+                                reports: hooks::HookReports::default(),
+                                reading: None,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        terminal_hosts
+    }
+
+    /// Starts a read of each remote host with agents on it, unless one is in
+    /// flight: what its hooks reported, and what its agents' transcripts say.
+    fn read_hosts(&mut self, cx: &mut Context<Self>) {
+        let skill_phases = AgentSettings::get_global(cx).skill_phases.clone();
+        for (identity, host) in self.hosts.iter_mut() {
+            if host.reading.is_some() {
+                continue;
+            }
+            let requests: Vec<RemoteTranscriptRequest> = self
+                .watched
+                .iter()
+                .filter(|(_, watched)| {
+                    watched.command.is_some() && watched.host.as_ref() == Some(identity)
+                })
+                .filter_map(|(id, watched)| {
+                    Some(RemoteTranscriptRequest {
+                        terminal: *id,
+                        directory: watched.directory.clone()?,
+                        process_id: watched.process_id,
+                        previous: watched.model.clone(),
+                        transcript: watched.transcript.clone(),
+                    })
+                })
+                .collect();
+            if requests.is_empty() {
+                continue;
+            }
+            let proto_client = host.client.read(cx).proto_client();
+            let offset = host.reports.offset();
+            let identity = identity.clone();
+            let skill_phases = skill_phases.clone();
+            host.reading = Some(cx.spawn(async move |this, cx| {
+                let read = read_host(proto_client, offset, requests, skill_phases).await;
+                this.update(cx, |this, cx| this.take_host_read(&identity, read, cx))
+                    .ok();
+            }));
+        }
+    }
+
+    fn take_host_read(
+        &mut self,
+        identity: &RemoteConnectionIdentity,
+        read: HostRead,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host) = self.hosts.get_mut(identity) else {
+            return;
+        };
+        host.reading = None;
+        let reported = read
+            .events
+            .is_some_and(|events| host.reports.ingest(events, Instant::now()));
+        self.take_models(read.transcripts, cx);
+        if reported {
+            cx.notify();
+        }
+    }
+}
+
+/// Reads what the hooks on a remote host appended past `offset`, and on in
+/// the transcript of each agent in `requests`.
+async fn read_host(
+    proto_client: AnyProtoClient,
+    offset: u64,
+    requests: Vec<RemoteTranscriptRequest>,
+    skill_phases: HashMap<String, Phase>,
+) -> HostRead {
+    let events = match proto_client
+        .request(proto::ReadAgentEvents {
+            project_id: REMOTE_SERVER_PROJECT_ID,
+            offset,
+        })
+        .await
+    {
+        Ok(response) if response.restarted => Some(hooks::Appended::Restarted),
+        Ok(response) if response.offset == offset => Some(hooks::Appended::Nothing),
+        Ok(response) => Some(hooks::Appended::Events {
+            text: response.text,
+            offset: response.offset,
+        }),
+        // Expected while the host is disconnected, or runs a Bench server
+        // older than this Bench.
+        Err(error) => {
+            log::debug!("reading agent events on a remote host: {error:#}");
+            None
+        }
+    };
+    let mut transcripts = Vec::new();
+    for request in requests {
+        let terminal = request.terminal;
+        match read_remote_transcript(&proto_client, request, &skill_phases).await {
+            Ok(read) => transcripts.push((terminal, read)),
+            Err(error) => log::debug!("reading an agent's transcript on a remote host: {error:#}"),
+        }
+    }
+    HostRead {
+        events,
+        transcripts,
+    }
+}
+
+/// Reads on in a remote agent's transcript: the one its process names, or
+/// the newest in its directory.
+async fn read_remote_transcript(
+    proto_client: &AnyProtoClient,
+    request: RemoteTranscriptRequest,
+    skill_phases: &HashMap<String, Phase>,
+) -> Result<TranscriptRead> {
+    let known_modified_ms = request.previous.as_ref().map(|probe| millis(probe.modified()));
+    let mut progress = request.transcript;
+    let mut found: Option<(PathBuf, SystemTime, Option<Vec<u8>>)> = None;
+    for _ in 0..REMOTE_TRANSCRIPT_CHUNKS {
+        let path = found.as_ref().map(|(path, _, _)| path.clone());
+        let offset = match &path {
+            Some(path) => activity::TranscriptProgress::next_offset(progress.as_ref(), path, u64::MAX),
+            None => progress.as_ref().map_or(0, |progress| progress.offset()),
+        };
+        let response = proto_client
+            .request(proto::ReadAgentTranscript {
+                project_id: REMOTE_SERVER_PROJECT_ID,
+                path: path.map(|path| path.to_string_lossy().into_owned()),
+                pid: request.process_id,
+                directory: request.directory.to_string_lossy().into_owned(),
+                offset,
+                max_bytes: REMOTE_TRANSCRIPT_CHUNK,
+                known_modified_ms,
+            })
+            .await?;
+        let Some(response_path) = response.path.map(PathBuf::from) else {
+            return Ok((None, None));
+        };
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_millis(response.modified_ms);
+        match &mut found {
+            Some((_, found_modified, _)) => *found_modified = modified,
+            None => found = Some((response_path.clone(), modified, response.tail)),
+        }
+        let expected =
+            activity::TranscriptProgress::next_offset(progress.as_ref(), &response_path, response.length);
+        if expected != offset {
+            // Another transcript than the one read so far, or the same one
+            // shorter: the next request reads it from the start.
+            progress = None;
+            continue;
+        }
+        let before = progress.as_ref().map(|progress| progress.offset());
+        let advanced = activity::take_appended(
+            &response_path,
+            progress,
+            response.length,
+            offset,
+            &response.appended,
+            skill_phases,
+        );
+        let caught_up = advanced.offset() >= response.length;
+        let stalled = before == Some(advanced.offset());
+        progress = Some(advanced);
+        if caught_up || stalled {
+            break;
+        }
+    }
+    let Some((path, modified, tail)) = found else {
+        return Ok((None, None));
+    };
+    let probe = claude_model::remote_probe(path, modified, tail.as_deref(), request.previous.as_ref());
+    Ok((Some(probe), progress))
+}
+
+fn millis(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
 }
 
 /// One agent, as [`AgentTracker::agents`] lists it.
@@ -1126,6 +1505,9 @@ pub struct AgentEntry<'a> {
     pub id: SharedString,
     /// The terminal it is running in, when one in this process is.
     pub terminal: Option<EntityId>,
+    /// The remote host it runs on, by its connection's name, for an agent in
+    /// a remote terminal whose host is known.
+    pub host: Option<SharedString>,
     pub command: SharedString,
     pub directory: Option<&'a Path>,
     pub state: AgentState,

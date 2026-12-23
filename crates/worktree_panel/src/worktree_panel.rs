@@ -204,6 +204,9 @@ impl RepositoryRow {
 /// A project as [`WorktreePanel::projects`] reports it.
 pub struct ProjectListing {
     pub name: SharedString,
+    /// The remote host the project is on, by its connection's name, or
+    /// `None` for this machine.
+    pub host: Option<SharedString>,
     /// The project's main checkout, which is what
     /// [`WorktreePanel::create_worktree_in_project`] takes to name it.
     pub root: Option<PathBuf>,
@@ -2092,6 +2095,7 @@ impl WorktreePanel {
     pub fn create_worktree_in_project(
         &mut self,
         root: &Path,
+        host: Option<&str>,
         name: Option<SharedString>,
         description: Option<SharedString>,
         issue: Option<Arc<Issue>>,
@@ -2125,7 +2129,10 @@ impl WorktreePanel {
         let Some(row) = self
             .tree(cx)
             .into_iter()
-            .find(|row| project_root(&row.key).as_deref() == Some(root))
+            .find(|row| {
+                project_root(&row.key).as_deref() == Some(root)
+                    && host_name(&row.key).as_deref() == host
+            })
         else {
             return Task::ready(Err(anyhow!(
                 "No project at {} is open in this window",
@@ -2179,15 +2186,11 @@ impl WorktreePanel {
     pub fn delete_worktree_at(
         &mut self,
         root: &Path,
+        host: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WorktreeDeletion>> {
-        let Some(worktree) = self
-            .tree(cx)
-            .into_iter()
-            .flat_map(|row| row.worktrees)
-            .find(|worktree| worktree.root.as_deref() == Some(root))
-        else {
+        let Some(worktree) = self.worktree_at(root, host, cx) else {
             return Task::ready(Err(anyhow!(
                 "{} is not a worktree Bench lists",
                 root.display()
@@ -2215,14 +2218,12 @@ impl WorktreePanel {
     pub fn worktree_workspace(
         &mut self,
         root: &Path,
+        host: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<Task<anyhow::Result<Entity<Workspace>>>> {
         let worktree = self
-            .tree(cx)
-            .into_iter()
-            .flat_map(|row| row.worktrees)
-            .find(|worktree| worktree.root.as_deref() == Some(root))
+            .worktree_at(root, host, cx)
             .with_context(|| format!("{} is not a worktree Bench lists", root.display()))?;
         if let Some(workspace) = worktree.workspace {
             return Ok(Task::ready(Ok(workspace)));
@@ -2243,6 +2244,15 @@ impl WorktreePanel {
         }))
     }
 
+    /// The worktree at `root` on `host`, or on this machine for `None`.
+    fn worktree_at(&self, root: &Path, host: Option<&str>, cx: &App) -> Option<WorktreeRow> {
+        self.tree(cx)
+            .into_iter()
+            .filter(|row| host_name(&row.key).as_deref() == host)
+            .flat_map(|row| row.worktrees)
+            .find(|worktree| worktree.root.as_deref() == Some(root))
+    }
+
     /// The projects the panel lists and their worktrees, for callers outside
     /// the panel.
     pub fn projects(&self, cx: &App) -> Vec<ProjectListing> {
@@ -2250,6 +2260,7 @@ impl WorktreePanel {
         self.tree(cx)
             .into_iter()
             .map(|row| ProjectListing {
+                host: host_name(&row.key),
                 linear_team: project_root(&row.key)
                     .zip(store.as_ref())
                     .and_then(|(root, store)| store.read(cx).get(&root, cx).linear_team),
@@ -5838,6 +5849,11 @@ fn project_root(key: &ProjectGroupKey) -> Option<PathBuf> {
     key.path_list().ordered_paths().next().cloned()
 }
 
+/// The name of the remote host a project is on, or `None` for this machine.
+fn host_name(key: &ProjectGroupKey) -> Option<SharedString> {
+    key.host().map(|host| host.display_name().into())
+}
+
 /// Whether a workspace is showing nothing at all, which is the state a window
 /// opened without a folder starts in.
 fn is_empty_workspace(workspace: &Entity<Workspace>, cx: &App) -> bool {
@@ -7435,7 +7451,7 @@ pub(crate) mod tests {
             worktree_with_a_nested_repository(cx).await;
 
         let declined = panel.update_in(&mut cx, |panel, window, cx| {
-            panel.delete_worktree_at(Path::new("/wt/fix"), window, cx)
+            panel.delete_worktree_at(Path::new("/wt/fix"), None, window, cx)
         });
         cx.run_until_parked();
         cx.dispatch_action(menu::Cancel);
@@ -7446,7 +7462,7 @@ pub(crate) mod tests {
         assert!(fs.is_dir(Path::new("/wt/fix")).await, "a no keeps it");
 
         let deleted = panel.update_in(&mut cx, |panel, window, cx| {
-            panel.delete_worktree_at(Path::new("/wt/fix"), window, cx)
+            panel.delete_worktree_at(Path::new("/wt/fix"), None, window, cx)
         });
         confirm_delete(&mut cx);
         assert_eq!(
@@ -7464,7 +7480,7 @@ pub(crate) mod tests {
             worktree_with_a_nested_repository(cx).await;
 
         let refused = panel.update_in(&mut cx, |panel, window, cx| {
-            panel.delete_worktree_at(Path::new("/outer"), window, cx)
+            panel.delete_worktree_at(Path::new("/outer"), None, window, cx)
         });
         assert!(refused.await.is_err());
     }
@@ -7724,6 +7740,7 @@ pub(crate) mod tests {
                 Path::new("/outer"),
                 None,
                 None,
+                None,
                 Some(an_issue("RB-116")),
                 false,
                 false,
@@ -7748,6 +7765,7 @@ pub(crate) mod tests {
         let created = panels[0].update_in(&mut cx, |panel, window, cx| {
             panel.create_worktree_in_project(
                 Path::new("/outer"),
+                None,
                 Some("Fix the login redirect".into()),
                 None,
                 None,
@@ -7767,6 +7785,7 @@ pub(crate) mod tests {
         let created = panels[0].update_in(&mut cx, |panel, window, cx| {
             panel.create_worktree_in_project(
                 Path::new("/outer"),
+                None,
                 None,
                 None,
                 None,

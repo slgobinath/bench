@@ -454,6 +454,7 @@ name = "agent_tracker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "claude_files",
  "core-foundation 0.10.0",
  "gpui",
  "libc",
@@ -461,10 +462,10 @@ dependencies = [
  "paths",
  "project",
  "remote",
+ "rpc",
  "serde",
  "serde_json",
  "settings",
- "sha2",
  "tempfile",
  "terminal",
  "terminal_host",
@@ -3097,6 +3098,19 @@ name = "clap_lex"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1d728cc89cf3aee9ff92b05e62b19ee65a02b5702cff7d5a377e32c6ae29d8d"
+
+[[package]]
+name = "claude_files"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "paths",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
 
 [[package]]
 name = "cli"
@@ -15410,6 +15424,7 @@ dependencies = [
  "askpass",
  "async-channel 2.5.0",
  "clap",
+ "claude_files",
  "client",
  "clock",
  "collections",

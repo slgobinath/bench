@@ -326,6 +326,10 @@ impl HeadlessProject {
         session.add_entity_request_handler(Self::handle_kill_terminal_session);
         session.add_entity_request_handler(Self::handle_end_terminal_sessions_inside);
         session.add_entity_request_handler(Self::handle_list_terminal_sessions);
+        session.add_entity_request_handler(Self::handle_read_agent_events);
+        session.add_entity_request_handler(Self::handle_read_agent_transcript);
+        session.add_entity_request_handler(Self::handle_set_up_claude);
+        session.add_entity_request_handler(Self::handle_claude_set_up_status);
         session.add_entity_message_handler(Self::handle_toggle_lsp_logs);
         session.add_entity_request_handler(Self::handle_open_image_by_path);
         session.add_entity_request_handler(Self::handle_trust_worktrees);
@@ -1571,6 +1575,144 @@ impl HeadlessProject {
             .collect();
         Ok(proto::ListTerminalSessionsResponse { sessions })
     }
+
+    async fn handle_read_agent_events(
+        _this: Entity<Self>,
+        envelope: TypedEnvelope<proto::ReadAgentEvents>,
+        cx: AsyncApp,
+    ) -> Result<proto::ReadAgentEventsResponse> {
+        let offset = envelope.payload.offset;
+        let appended = cx
+            .background_spawn(async move {
+                claude_files::read_appended(
+                    &claude_files::Paths::for_host().events,
+                    offset,
+                    AGENT_EVENTS_MAX_BYTES,
+                )
+            })
+            .await;
+        Ok(match appended {
+            claude_files::Appended::Nothing => proto::ReadAgentEventsResponse {
+                offset,
+                text: String::new(),
+                restarted: false,
+            },
+            claude_files::Appended::Events { text, offset } => proto::ReadAgentEventsResponse {
+                offset,
+                text,
+                restarted: false,
+            },
+            claude_files::Appended::Restarted => proto::ReadAgentEventsResponse {
+                offset: 0,
+                text: String::new(),
+                restarted: true,
+            },
+        })
+    }
+
+    async fn handle_read_agent_transcript(
+        _this: Entity<Self>,
+        envelope: TypedEnvelope<proto::ReadAgentTranscript>,
+        cx: AsyncApp,
+    ) -> Result<proto::ReadAgentTranscriptResponse> {
+        let request = envelope.payload;
+        cx.background_spawn(async move { read_agent_transcript(request) })
+            .await
+    }
+
+    async fn handle_set_up_claude(
+        _this: Entity<Self>,
+        envelope: TypedEnvelope<proto::SetUpClaude>,
+        cx: AsyncApp,
+    ) -> Result<proto::SetUpClaudeResponse> {
+        let request = envelope.payload;
+        let outcome = cx
+            .background_spawn(async move {
+                let projects: Vec<PathBuf> = request.trust.iter().map(PathBuf::from).collect();
+                claude_files::set_up(
+                    &claude_files::Paths::for_host(),
+                    &projects,
+                    Ok(claude_files::McpServer {
+                        command: request.mcp_command,
+                        args: request.mcp_args,
+                        replace: true,
+                    }),
+                )
+            })
+            .await?;
+        Ok(proto::SetUpClaudeResponse {
+            summary: outcome.summary(),
+        })
+    }
+
+    async fn handle_claude_set_up_status(
+        _this: Entity<Self>,
+        _envelope: TypedEnvelope<proto::ClaudeSetUpStatus>,
+        cx: AsyncApp,
+    ) -> Result<proto::ClaudeSetUpStatusResponse> {
+        let set_up = cx
+            .background_spawn(async { claude_files::is_set_up(&claude_files::Paths::for_host()) })
+            .await;
+        Ok(proto::ClaudeSetUpStatusResponse { set_up })
+    }
+}
+
+/// How large Bench's events file on the host may grow before it is
+/// truncated, as on the client's own machine.
+const AGENT_EVENTS_MAX_BYTES: u64 = 1 << 20;
+
+/// The most of a transcript one read sends, so that a long session is read
+/// over several requests rather than in one message.
+const AGENT_TRANSCRIPT_MAX_BYTES: u64 = 1 << 20;
+
+/// The end of a transcript sent for the client to find the model in.
+const AGENT_TRANSCRIPT_TAIL_BYTES: u64 = 256 * 1024;
+
+fn read_agent_transcript(
+    request: proto::ReadAgentTranscript,
+) -> Result<proto::ReadAgentTranscriptResponse> {
+    let found = match request.path.as_deref().map(PathBuf::from) {
+        Some(path) => std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .map(|modified| (path, modified)),
+        None => claude_files::find_transcript(
+            &claude_files::claude_directory(),
+            Path::new(&request.directory),
+            request.pid,
+        ),
+    };
+    let Some((path, modified)) = found else {
+        return Ok(proto::ReadAgentTranscriptResponse::default());
+    };
+    let modified_ms = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    let length = std::fs::metadata(&path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .len();
+    let max_bytes = request.max_bytes.clamp(1, AGENT_TRANSCRIPT_MAX_BYTES);
+    let appended = if request.offset < length {
+        claude_files::read_from(&path, request.offset, max_bytes)
+            .with_context(|| format!("reading {}", path.display()))?
+    } else {
+        Vec::new()
+    };
+    let tail = if request.known_modified_ms == Some(modified_ms) {
+        None
+    } else {
+        Some(
+            claude_files::read_tail(&path, AGENT_TRANSCRIPT_TAIL_BYTES)
+                .with_context(|| format!("reading {}", path.display()))?,
+        )
+    };
+    Ok(proto::ReadAgentTranscriptResponse {
+        path: Some(path.to_string_lossy().into_owned()),
+        length,
+        modified_ms,
+        appended,
+        tail,
+    })
 }
 
 fn prompt_to_proto(
@@ -1607,4 +1749,42 @@ fn find_venv_python(working_directory: &str) -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_transcript_is_read_in_pieces_and_its_tail_only_when_it_changed() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("session.jsonl");
+        std::fs::write(&path, "0123456789")?;
+        let request = |offset, max_bytes, known_modified_ms| proto::ReadAgentTranscript {
+            project_id: REMOTE_SERVER_PROJECT_ID,
+            path: Some(path.to_string_lossy().into_owned()),
+            pid: None,
+            directory: String::new(),
+            offset,
+            max_bytes,
+            known_modified_ms,
+        };
+
+        let first = read_agent_transcript(request(2, 3, None))?;
+        assert_eq!(first.length, 10);
+        assert_eq!(first.appended, b"234");
+        assert_eq!(first.tail.as_deref(), Some(&b"0123456789"[..]));
+
+        let again = read_agent_transcript(request(5, 100, Some(first.modified_ms)))?;
+        assert_eq!(again.appended, b"56789");
+        assert_eq!(again.tail, None, "an unchanged transcript sends no tail");
+
+        let past_the_end = read_agent_transcript(request(20, 100, Some(first.modified_ms)))?;
+        assert!(past_the_end.appended.is_empty());
+
+        std::fs::remove_file(&path)?;
+        let gone = read_agent_transcript(request(0, 100, None))?;
+        assert_eq!(gone.path, None);
+        Ok(())
+    }
 }

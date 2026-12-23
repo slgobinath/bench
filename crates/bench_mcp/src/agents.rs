@@ -8,29 +8,32 @@
 //! line goes in a file under `.bench/` in the worktree and the agent is sent a
 //! line pointing to it.
 //!
-//! What an agent did is read from its transcript, which Bench reads only on
-//! this machine so far, so these tools refuse agents on SSH hosts.
+//! What an agent did is read from its transcript. For an agent on an SSH
+//! host, Bench's server there reads the transcript and the hook events, and
+//! writes the files under `.bench/`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use agent_tracker::activity::{ConversationKind, read_conversation};
+use agent_tracker::activity::ConversationKind;
 use agent_tracker::{AgentSettings, AgentState, AgentTracker, claude_setup};
 use anyhow::{Context as _, Result};
 use context_server::listener::{McpServerTool, ToolContext, ToolResponse};
 use context_server::types::ToolAnnotations;
+use futures::AsyncWriteExt as _;
 use gpui::{
     App, AppContext as _, AsyncApp, Entity, EntityId, Global, SharedString, Subscription,
     SystemNotification, TaskExt as _, WeakEntity,
 };
+use remote::{Interactive, RemoteClient};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::Settings as _;
 use terminal::Terminal;
 use util::ResultExt as _;
 
-use crate::{read_only, respond, window_projects};
+use crate::{find_worktree, read_only, respond};
 
 /// The longest message typed into an agent as it is. Claude Code takes a
 /// paste of a few hundred characters on one line as typed text.
@@ -83,6 +86,25 @@ struct Parent {
     directory: PathBuf,
 }
 
+/// The machine an agent's files are on: this one, or the SSH host its
+/// terminal runs on.
+#[derive(Clone)]
+enum Machine {
+    Local,
+    Host(Entity<RemoteClient>),
+}
+
+/// The machine the shell of `terminal` runs on.
+fn machine_of(terminal: &Entity<Terminal>, cx: &App) -> Result<Machine> {
+    if !terminal.read(cx).is_remote_terminal() {
+        return Ok(Machine::Local);
+    }
+    AgentTracker::try_global(cx)
+        .and_then(|tracker| tracker.read(cx).remote_client(terminal.entity_id()))
+        .map(Machine::Host)
+        .context("Bench hasn't found which host the agent is on yet; try again in a moment")
+}
+
 fn agent_id(terminal: EntityId) -> String {
     format!("terminal-{terminal}")
 }
@@ -104,10 +126,6 @@ fn agent_terminal(agent: &str, cx: &App) -> Result<Entity<Terminal>> {
         .and_then(|tracker| tracker.read(cx).terminal(id))
         .with_context(|| format!("No terminal {agent} is open in Bench"))?;
     anyhow::ensure!(
-        !terminal.read(cx).is_remote_terminal(),
-        "{agent} is on an SSH host, and Bench can't drive agents there yet"
-    );
-    anyhow::ensure!(
         agent_ui::runs_claude(terminal.read(cx)),
         "{agent} is not running Claude Code"
     );
@@ -121,7 +139,7 @@ fn caller_terminal(context: &ToolContext, cx: &App) -> Option<Entity<Terminal>> 
     let tracker = AgentTracker::try_global(cx)?;
     match tracker
         .read(cx)
-        .terminals_running(process, context.client_host.is_some(), cx)
+        .terminals_running(process, context.client_host.as_deref(), cx)
         .as_slice()
     {
         [terminal] => Some(terminal.clone()),
@@ -160,9 +178,14 @@ pub(crate) struct AgentListing {
     is_you: bool,
 }
 
-/// The Claude agents running in Bench's terminals on this machine inside
-/// `root`, which the agent tools can address.
-pub(crate) fn agents_in(root: &Path, context: &ToolContext, cx: &App) -> Vec<AgentListing> {
+/// The Claude agents running in Bench's terminals inside `root` on `host`,
+/// or on this machine for `None`, which the agent tools can address.
+pub(crate) fn agents_in(
+    root: &Path,
+    host: Option<&str>,
+    context: &ToolContext,
+    cx: &App,
+) -> Vec<AgentListing> {
     let Some(tracker) = AgentTracker::try_global(cx) else {
         return Vec::new();
     };
@@ -174,10 +197,15 @@ pub(crate) fn agents_in(root: &Path, context: &ToolContext, cx: &App) -> Vec<Age
         .filter(|agent| agent.directory.is_some_and(|directory| directory.starts_with(root)))
         .filter_map(|agent| {
             let terminal = agent.terminal?;
-            let is_local = tracker
-                .terminal(terminal)
-                .is_some_and(|terminal| !terminal.read(cx).is_remote_terminal());
-            is_local.then(|| AgentListing {
+            let is_remote = tracker
+                .terminal(terminal)?
+                .read(cx)
+                .is_remote_terminal();
+            let on_host = match host {
+                Some(host) => agent.host.as_deref() == Some(host),
+                None => !is_remote,
+            };
+            on_host.then(|| AgentListing {
                 id: agent_id(terminal),
                 state: state_name(agent.state),
                 is_you: caller == Some(terminal),
@@ -194,6 +222,7 @@ fn state_of(terminal: EntityId, cx: &App) -> Option<AgentState> {
 /// when it is too long to type.
 async fn deliver(
     terminal: &Entity<Terminal>,
+    machine: &Machine,
     worktree: &Path,
     message: &str,
     cx: &mut AsyncApp,
@@ -202,13 +231,15 @@ async fn deliver(
     anyhow::ensure!(!message.is_empty(), "The message is empty");
     let typed = if message.contains('\n') || message.chars().count() > MAX_TYPED_MESSAGE {
         let id = agent_id(terminal.entity_id());
-        let worktree = worktree.to_path_buf();
-        let message = message.to_owned();
-        let path = cx
-            .background_spawn(async move {
-                write_bench_file(&worktree, "messages", &format!("{id}-"), &message).await
-            })
-            .await?;
+        let path = write_bench_file_on(
+            machine,
+            worktree,
+            "messages",
+            &format!("{id}-"),
+            message,
+            cx,
+        )
+        .await?;
         format!("Read {} and follow it.", path.display())
     } else {
         message.to_owned()
@@ -218,6 +249,109 @@ async fn deliver(
         terminal.input(&b"\r"[..]);
     });
     Ok(())
+}
+
+/// Writes `contents` to a new file in `.bench/<folder>` of `worktree` on
+/// `machine`, making sure the repository ignores `.bench/`, and returns its
+/// path there.
+async fn write_bench_file_on(
+    machine: &Machine,
+    worktree: &Path,
+    folder: &str,
+    prefix: &str,
+    contents: &str,
+    cx: &mut AsyncApp,
+) -> Result<PathBuf> {
+    match machine {
+        Machine::Local => {
+            let worktree = worktree.to_path_buf();
+            let folder = folder.to_owned();
+            let prefix = prefix.to_owned();
+            let contents = contents.to_owned();
+            cx.background_spawn(async move {
+                write_bench_file(&worktree, &folder, &prefix, &contents).await
+            })
+            .await
+        }
+        Machine::Host(client) => {
+            write_bench_file_on_host(client, worktree, folder, prefix, contents, cx).await
+        }
+    }
+}
+
+/// [`write_bench_file`] on an SSH host, run there by `sh` with the contents
+/// on its standard input.
+async fn write_bench_file_on_host(
+    client: &Entity<RemoteClient>,
+    worktree: &Path,
+    folder: &str,
+    prefix: &str,
+    contents: &str,
+    cx: &mut AsyncApp,
+) -> Result<PathBuf> {
+    const SCRIPT: &str = r#"set -e
+worktree=$1 folder=$2 prefix=$3
+if exclude=$(git -C "$worktree" rev-parse --path-format=absolute --git-path info/exclude 2>/dev/null); then
+  mkdir -p "$(dirname "$exclude")"
+  if ! grep -qxF '/.bench/' "$exclude" 2>/dev/null; then
+    if [ -s "$exclude" ] && [ -n "$(tail -c 1 "$exclude")" ]; then printf '
+' >> "$exclude"; fi
+    printf '/.bench/
+' >> "$exclude"
+  fi
+fi
+directory="$worktree/.bench/$folder"
+mkdir -p "$directory"
+number=1
+while [ -e "$directory/$prefix$number.md" ]; do number=$((number + 1)); done
+cat > "$directory/$prefix$number.md"
+printf '%s' "$directory/$prefix$number.md""#;
+    let arguments = vec![
+        "-c".to_owned(),
+        SCRIPT.to_owned(),
+        "sh".to_owned(),
+        worktree.to_string_lossy().into_owned(),
+        folder.to_owned(),
+        prefix.to_owned(),
+    ];
+    let template = client.read_with(cx, |client, _| {
+        client.build_command(
+            Some("sh".to_owned()),
+            &arguments,
+            &HashMap::default(),
+            None,
+            None,
+            Interactive::No,
+        )
+    })?;
+    let mut command = util::command::new_command(template.program);
+    command
+        .args(template.args)
+        .envs(template.env)
+        .stdin(util::command::Stdio::piped())
+        .stdout(util::command::Stdio::piped())
+        .stderr(util::command::Stdio::piped())
+        .kill_on_drop(true);
+    let contents = contents.to_owned();
+    let output = cx
+        .background_spawn(async move {
+            let mut child = command.spawn().context("running a command on the host")?;
+            let mut stdin = child.stdin.take().context("the host command has no stdin")?;
+            stdin.write_all(contents.as_bytes()).await?;
+            stdin.flush().await?;
+            drop(stdin);
+            anyhow::Ok(child.output().await?)
+        })
+        .await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "writing a file under {} on the host failed: {}",
+        worktree.display(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    anyhow::ensure!(!path.is_empty(), "the host did not say where it wrote the file");
+    Ok(PathBuf::from(path))
 }
 
 /// Writes `contents` to a new file in `.bench/<folder>` of `worktree`, making
@@ -304,9 +438,10 @@ async fn wait_for_first_screen(terminal: &Entity<Terminal>, cx: &mut AsyncApp) -
 #[derive(Clone)]
 pub(crate) struct StartAgent;
 
-/// Starts Claude Code in a new terminal tab in a worktree on this machine and
-/// gives it `message`, then returns without waiting for it to finish. The
-/// person can watch the agent in its tab and take over at any time.
+/// Starts Claude Code in a new terminal tab in a worktree, on this machine or
+/// on an SSH host, and gives it `message`, then returns without waiting for
+/// it to finish. The person can watch the agent in its tab and take over at
+/// any time.
 ///
 /// A message longer than one line is written to a file under `.bench/` in the
 /// worktree and the agent is told to read it, so write a complete brief: the
@@ -318,12 +453,17 @@ pub(crate) struct StartAgent;
 /// for it instead. The agent's permission prompts go to the person, not to
 /// you.
 ///
-/// `bench: set up Claude` must have been run, and at most the number of
-/// agents set in `agents.max_running_agents` may run at once.
+/// `bench: set up Claude` must have been run on the worktree's machine, and
+/// at most the number of agents set in `agents.max_running_agents` may run at
+/// once, counted across machines.
 #[derive(Deserialize, JsonSchema)]
 pub(crate) struct StartAgentInput {
     /// The worktree's directory, as `list_projects` or `board` gives it.
     worktree: String,
+    /// The SSH host the worktree is on, as `list_projects` gives it, or
+    /// `local` for this machine. Defaults to your own machine.
+    #[serde(default)]
+    host: Option<String>,
     /// The task for the agent.
     message: String,
     /// Have Bench tell you each time the agent finishes a turn. Defaults to
@@ -336,6 +476,8 @@ pub(crate) struct StartAgentInput {
 pub(crate) struct StartAgentOutput {
     /// The agent's id, for the other agent tools.
     agent: String,
+    /// The SSH host it runs on, or null for this machine.
+    host: Option<String>,
     /// Pass it to `wait_for_agent` as `after_turn` to wait for the reply to
     /// this message.
     turn: u64,
@@ -364,16 +506,7 @@ impl McpServerTool for StartAgent {
         cx: &mut AsyncApp,
     ) -> Result<ToolResponse<Self::Output>> {
         let root = PathBuf::from(&input.worktree);
-        let set_up = cx
-            .background_spawn(async { claude_setup::is_set_up() })
-            .await;
-        anyhow::ensure!(
-            set_up,
-            "Claude Code isn't set up for Bench's agents on this machine. Ask the person to \
-             run `bench: set up Claude` from the command palette."
-        );
-
-        let (window, panel, parent) = cx.update(|cx| {
+        let (window, panel, host, parent) = cx.update(|cx| {
             let running = AgentTracker::try_global(cx)
                 .map_or(0, |tracker| tracker.read(cx).summary().total());
             let limit = AgentSettings::get_global(cx).max_running_agents;
@@ -382,35 +515,45 @@ impl McpServerTool for StartAgent {
                 "{running} agents are running, and `agents.max_running_agents` allows {limit}. \
                  Wait for one to finish, or ask the person to raise the limit."
             );
-            let (window, panel) = window_projects(cx)
-                .into_iter()
-                .find(|(_, _, projects)| {
-                    projects
-                        .iter()
-                        .flat_map(|project| &project.worktrees)
-                        .any(|worktree| worktree.root.as_deref() == Some(root.as_path()))
-                })
-                .map(|(window, panel, _)| (window, panel))
-                .with_context(|| format!("{} is not a worktree Bench lists", root.display()))?;
+            let (window, panel, host) =
+                find_worktree(&root, input.host.as_deref(), &context, cx)?;
             let parent = caller_terminal(&context, cx).map(|terminal| Parent {
                 terminal: terminal.downgrade(),
                 directory: context.client_directory.clone().unwrap_or_default(),
             });
-            anyhow::Ok((window, panel, parent))
+            anyhow::Ok((window, panel, host, parent))
         })?;
 
         let workspace = cx
             .update_window(window.into(), |_, window, cx| {
-                panel.update(cx, |panel, cx| panel.worktree_workspace(&root, window, cx))
+                panel.update(cx, |panel, cx| {
+                    panel.worktree_workspace(&root, host.as_deref(), window, cx)
+                })
             })??
             .await?;
-        let remote = workspace.read_with(cx, |workspace, cx| {
-            workspace.project().read(cx).is_via_remote_server()
+        let machine = workspace.read_with(cx, |workspace, cx| {
+            match workspace.project().read(cx).remote_client() {
+                Some(client) => Machine::Host(client),
+                None => Machine::Local,
+            }
         });
+        let set_up = match &machine {
+            Machine::Local => {
+                cx.background_spawn(async { claude_setup::is_set_up() })
+                    .await
+            }
+            Machine::Host(client) => claude_setup::is_set_up_on_host(client, cx).await?,
+        };
         anyhow::ensure!(
-            !remote,
-            "{} is on an SSH host, and Bench can't start agents there yet",
-            root.display()
+            set_up,
+            "Claude Code isn't set up for Bench's agents on {}. Ask the person to run `bench: \
+             set up Claude` from the command palette{}.",
+            host.as_deref().unwrap_or("this machine"),
+            if host.is_some() {
+                " with a project on that host open"
+            } else {
+                ""
+            }
         );
 
         let terminal = cx
@@ -449,8 +592,8 @@ impl McpServerTool for StartAgent {
         });
 
         let turn = cx.update(|cx| turns(id, cx));
-        deliver(&terminal, &root, &input.message, cx).await?;
-        respond(StartAgentOutput { agent, turn })
+        deliver(&terminal, &machine, &root, &input.message, cx).await?;
+        respond(StartAgentOutput { agent, host, turn })
     }
 }
 
@@ -556,14 +699,30 @@ fn report(
             reply.as_ref()
         }
     );
+    let machine = match machine_of(&parent_terminal, cx) {
+        Ok(machine) => machine,
+        Err(error) => {
+            log::error!("reporting {agent}'s turn: {error:#}");
+            cx.show_system_notification(SystemNotification {
+                tag: format!("agent-report:{agent}").into(),
+                title: format!("The agent in {worktree_name} finished").into(),
+                body: "Bench couldn't reach the host of the agent that started it.".into(),
+                actions: Vec::new(),
+            });
+            return;
+        }
+    };
     cx.spawn(async move |cx| {
-        let directory = parent.directory.clone();
         let prefix = format!("{agent}-turn-{turn}-");
-        let path = cx
-            .background_spawn(async move {
-                write_bench_file(&directory, "reports", &prefix, &contents).await
-            })
-            .await?;
+        let path = write_bench_file_on(
+            &machine,
+            &parent.directory,
+            "reports",
+            &prefix,
+            &contents,
+            cx,
+        )
+        .await?;
         parent_terminal.update(cx, |terminal, _| {
             terminal.paste(&format!(
                 "Agent {agent} in {worktree_name} finished a turn: read {}",
@@ -580,8 +739,9 @@ fn report(
 pub(crate) struct SendToAgent;
 
 /// Sends a message to an agent started with `start_agent`, or to any Claude
-/// running in one of Bench's terminals on this machine. If it is in the middle
-/// of a turn, Claude queues the message and takes it after the turn.
+/// running in one of Bench's terminals, on this machine or an SSH host. If it
+/// is in the middle of a turn, Claude queues the message and takes it after
+/// the turn.
 #[derive(Deserialize, JsonSchema)]
 pub(crate) struct SendToAgentInput {
     /// The agent's id, such as `terminal-42`, from `start_agent` or from a
@@ -622,7 +782,7 @@ impl McpServerTool for SendToAgent {
         _context: ToolContext,
         cx: &mut AsyncApp,
     ) -> Result<ToolResponse<Self::Output>> {
-        let (terminal, directory, turn, state) = cx.update(|cx| {
+        let (terminal, machine, directory, turn, state) = cx.update(|cx| {
             let terminal = agent_terminal(&input.agent, cx)?;
             let id = terminal.entity_id();
             let directory = cx
@@ -630,9 +790,10 @@ impl McpServerTool for SendToAgent {
                 .and_then(|lineage| Some(lineage.children.get(&id)?.worktree.clone()))
                 .or_else(|| terminal.read(cx).working_directory())
                 .context("Bench doesn't know which folder the agent is in")?;
-            anyhow::Ok((terminal, directory, turns(id, cx), state_of(id, cx)))
+            let machine = machine_of(&terminal, cx)?;
+            anyhow::Ok((terminal, machine, directory, turns(id, cx), state_of(id, cx)))
         })?;
-        deliver(&terminal, &directory, &input.message, cx).await?;
+        deliver(&terminal, &machine, &directory, &input.message, cx).await?;
         respond(SendToAgentOutput {
             turn,
             state: state.map(state_name),
@@ -831,23 +992,19 @@ impl McpServerTool for ReadAgent {
         _context: ToolContext,
         cx: &mut AsyncApp,
     ) -> Result<ToolResponse<Self::Output>> {
-        let path = cx.update(|cx| {
-            let terminal = agent_terminal(&input.agent, cx)?;
-            AgentTracker::try_global(cx)
-                .and_then(|tracker| {
-                    Some(tracker.read(cx).transcript_path(terminal.entity_id())?.to_path_buf())
-                })
-                .with_context(|| {
-                    format!(
-                        "Bench hasn't found {}'s transcript yet; try again in a moment",
-                        input.agent
-                    )
-                })
-        })?;
         let offset = input.cursor.unwrap_or(0);
-        let (entries, cursor) = cx
-            .background_spawn(async move { read_conversation(&path, offset) })
-            .await?;
+        let read = cx.update(|cx| {
+            let terminal = agent_terminal(&input.agent, cx)?;
+            let tracker = AgentTracker::try_global(cx).context("Bench is not tracking agents")?;
+            anyhow::Ok(
+                tracker
+                    .read(cx)
+                    .conversation(terminal.entity_id(), offset, cx),
+            )
+        })?;
+        let (entries, cursor) = read
+            .await
+            .with_context(|| format!("reading {}'s conversation", input.agent))?;
         let skipped = entries.len().saturating_sub(MAX_ENTRIES);
         let entries = entries
             .into_iter()

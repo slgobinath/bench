@@ -98,3 +98,66 @@ message TerminalForeground {
   string directory = 4;
   optional string shell_directory = 5;
 }
+
+// What Claude Code's hooks have appended to Bench's events file on the host
+// past `offset`.
+message ReadAgentEvents {
+  uint64 project_id = 1;
+  uint64 offset = 2;
+}
+
+message ReadAgentEventsResponse {
+  // Where the next read starts.
+  uint64 offset = 1;
+  string text = 2;
+  // The file was truncated, so the next read starts from the top.
+  bool restarted = 3;
+}
+
+// Part of the transcript of a Claude Code session on the host: the one at
+// `path` when it is given, or else the one process `pid` is running, or
+// else the newest of the sessions run in `directory`.
+message ReadAgentTranscript {
+  uint64 project_id = 1;
+  optional string path = 2;
+  optional uint32 pid = 3;
+  string directory = 4;
+  uint64 offset = 5;
+  uint64 max_bytes = 6;
+  // When the transcript last changed as the client last read it, in
+  // milliseconds since the epoch. A tail is sent only when it changed since.
+  optional uint64 known_modified_ms = 7;
+}
+
+message ReadAgentTranscriptResponse {
+  // Absent when there is no transcript.
+  optional string path = 1;
+  uint64 length = 2;
+  uint64 modified_ms = 3;
+  // The bytes from the request's offset, up to its `max_bytes`.
+  bytes appended = 4;
+  // The end of the transcript, which names the model in use.
+  optional bytes tail = 5;
+}
+
+// Prepares Claude Code on the host for the agents Bench starts there.
+message SetUpClaude {
+  uint64 project_id = 1;
+  // The main checkouts to trust.
+  repeated string trust = 2;
+  // How Claude Code starts Bench's MCP server on the host.
+  string mcp_command = 3;
+  repeated string mcp_args = 4;
+}
+
+message SetUpClaudeResponse {
+  string summary = 1;
+}
+
+message ClaudeSetUpStatus {
+  uint64 project_id = 1;
+}
+
+message ClaudeSetUpStatusResponse {
+  bool set_up = 1;
+}

@@ -31,7 +31,6 @@
 //!    single `cargo test` in the middle of an edit would move the card.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -871,6 +870,11 @@ impl TranscriptProgress {
         &self.path
     }
 
+    /// How far into the transcript this has read.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
     /// Whether this has read the same transcript as far as `other` has, so
     /// that nothing it shows can have changed.
     pub fn same_as(&self, other: &Self) -> bool {
@@ -889,27 +893,57 @@ pub fn advance_transcript(
     skill_phases: &HashMap<String, Phase>,
 ) -> Option<TranscriptProgress> {
     let length = std::fs::metadata(path).ok()?.len();
-    let mut progress = previous
+    let offset = previous
+        .as_ref()
         .filter(|previous| previous.path == path && previous.offset <= length)
+        .map_or(0, |previous| previous.offset);
+    if offset == length {
+        return Some(take_appended(path, previous, length, offset, &[], skill_phases));
+    }
+    let appended = match claude_files::read_from(path, offset, length - offset) {
+        Ok(appended) => appended,
+        Err(error) => {
+            log::warn!("reading {}: {error:#}", path.display());
+            Vec::new()
+        }
+    };
+    Some(take_appended(
+        path,
+        previous,
+        length,
+        offset,
+        &appended,
+        skill_phases,
+    ))
+}
+
+/// Takes in `appended`, the bytes of the transcript at `path` from `offset`
+/// on, which is now `length` long. A different transcript, or one that got
+/// shorter, is taken from the start, so `offset` is then expected to be 0.
+pub fn take_appended(
+    path: &Path,
+    previous: Option<TranscriptProgress>,
+    length: u64,
+    offset: u64,
+    appended: &[u8],
+    skill_phases: &HashMap<String, Phase>,
+) -> TranscriptProgress {
+    let mut progress = previous
+        .filter(|previous| {
+            previous.path == path && previous.offset <= length && previous.offset == offset
+        })
         .unwrap_or_else(|| TranscriptProgress {
             path: path.to_path_buf(),
             offset: 0,
             stats: TranscriptStats::default(),
             activity: Activity::default(),
         });
-    if progress.offset == length {
-        return Some(progress);
+    if progress.offset != offset {
+        return progress;
     }
-    let appended = match read_from(path, progress.offset) {
-        Ok(appended) => appended,
-        Err(error) => {
-            log::warn!("reading {}: {error:#}", path.display());
-            return Some(progress);
-        }
-    };
     // A line still being written is left for the next read.
     let Some(complete) = appended.iter().rposition(|byte| *byte == b'\n') else {
-        return Some(progress);
+        return progress;
     };
     let text = String::from_utf8_lossy(&appended[..=complete]);
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
@@ -920,7 +954,17 @@ pub fn advance_transcript(
         progress.activity.take_entry(&entry, skill_phases);
     }
     progress.offset += complete as u64 + 1;
-    Some(progress)
+    progress
+}
+
+impl TranscriptProgress {
+    /// Where the next read of the transcript starts, which is 0 for a
+    /// transcript other than this one's or one that got shorter.
+    pub fn next_offset(progress: Option<&Self>, path: &Path, length: u64) -> u64 {
+        progress
+            .filter(|progress| progress.path == path && progress.offset <= length)
+            .map_or(0, |progress| progress.offset)
+    }
 }
 
 /// What one entry of a conversation is.
@@ -946,10 +990,17 @@ pub struct ConversationEntry {
 ///
 /// Blocking, for a background thread.
 pub fn read_conversation(path: &Path, offset: u64) -> Result<(Vec<ConversationEntry>, u64)> {
-    let appended =
-        read_from(path, offset).with_context(|| format!("reading {}", path.display()))?;
+    let appended = claude_files::read_from(path, offset, u64::MAX)
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(conversation_in(&appended, offset))
+}
+
+/// The main conversation in `appended`, the bytes of a transcript from
+/// `offset` on, and the offset to read on from next time. A line still being
+/// written is left for the next read.
+pub fn conversation_in(appended: &[u8], offset: u64) -> (Vec<ConversationEntry>, u64) {
     let Some(complete) = appended.iter().rposition(|byte| *byte == b'\n') else {
-        return Ok((Vec::new(), offset));
+        return (Vec::new(), offset);
     };
     let text = String::from_utf8_lossy(&appended[..=complete]);
     let mut entries = Vec::new();
@@ -959,7 +1010,7 @@ pub fn read_conversation(path: &Path, offset: u64) -> Result<(Vec<ConversationEn
         };
         conversation_entries(&entry, &mut entries);
     }
-    Ok((entries, offset + complete as u64 + 1))
+    (entries, offset + complete as u64 + 1)
 }
 
 fn conversation_entries(entry: &Value, entries: &mut Vec<ConversationEntry>) {
@@ -1012,14 +1063,6 @@ fn conversation_entries(entry: &Value, entries: &mut Vec<ConversationEntry>) {
         }
         _ => {}
     }
-}
-
-fn read_from(path: &Path, offset: u64) -> std::io::Result<Vec<u8>> {
-    let mut file = std::fs::File::open(path)?;
-    file.seek(SeekFrom::Start(offset))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -1489,4 +1532,47 @@ mod tests {
         assert_eq!(third.stats.input_tokens, 5, "a new transcript starts from nothing");
         assert_eq!(third.activity.phase(), None);
     }
+
+    #[test]
+    fn a_transcript_read_in_pieces_ends_where_one_read_does() {
+        let path = Path::new("/host/transcript.jsonl");
+        let lines = [
+            r#"{"type":"user","timestamp":"2026-12-22T10:00:00Z","message":{"role":"user","content":"Fix the login"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-22T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn"}}"#,
+        ];
+        let text = format!("{}\n{}\n", lines[0], lines[1]);
+        let bytes = text.as_bytes();
+        let length = bytes.len() as u64;
+        let phases = HashMap::default();
+
+        let whole = take_appended(path, None, length, 0, bytes, &phases);
+
+        // A piece that ends inside a line keeps that line for the next one.
+        let split = lines[0].len() + 10;
+        let first = take_appended(path, None, length, 0, &bytes[..split], &phases);
+        assert_eq!(first.offset(), lines[0].len() as u64 + 1);
+        let offset = TranscriptProgress::next_offset(Some(&first), path, length);
+        let rest = take_appended(
+            path,
+            Some(first),
+            length,
+            offset,
+            &bytes[offset as usize..],
+            &phases,
+        );
+        assert_eq!(rest.offset(), length);
+        assert_eq!(rest.activity, whole.activity);
+
+        assert_eq!(
+            TranscriptProgress::next_offset(Some(&rest), Path::new("/host/other.jsonl"), length),
+            0,
+            "another transcript is read from the start"
+        );
+        assert_eq!(
+            TranscriptProgress::next_offset(Some(&rest), path, 4),
+            0,
+            "so is a transcript that got shorter"
+        );
+    }
+
 }
